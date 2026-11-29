@@ -1,0 +1,711 @@
+export const VOICE_PRESETS = [
+  {
+    id: "ranran",
+    name: "超自然-燃燃",
+    tone: "清晰、稳重、适合培训讲解",
+    sayVoice: "Tingting",
+    speechRate: 188,
+    qwenVoice: "Elias",
+    qwenInstructions: "请用自然、稳重、有人情味的企业培训讲解口吻朗读，像经验丰富的现场培训讲师面对面说明，语速自然，停顿清晰，不要过度播音腔。",
+  },
+  {
+    id: "qingyan",
+    name: "轻演-知秋",
+    tone: "偏讲师口吻，适合课程拆解",
+    sayVoice: "Tingting",
+    speechRate: 210,
+    qwenVoice: "Elias",
+    qwenInstructions: "请用轻快、亲切、比较有交流感的中文讲解口吻朗读，像年轻讲师在做课程拆解，语气自然，不要夸张表演。",
+  },
+  {
+    id: "jingbo",
+    name: "专业-景柏",
+    tone: "偏企业汇报，适合制度说明",
+    sayVoice: "Tingting",
+    speechRate: 172,
+    qwenVoice: "Neil",
+    qwenInstructions: "请用专业、沉稳、清晰的中文制度宣讲口吻朗读，像资深讲师在做企业规范说明，语速稍慢，重点清楚，但不要过于生硬。",
+  },
+];
+
+export const QWEN_VOICE_OPTIONS = [
+  {
+    id: "",
+    name: "跟随声音风格",
+  },
+  {
+    id: "Elias",
+    name: "固定 Elias（墨讲师）",
+  },
+  {
+    id: "Neil",
+    name: "固定 Neil（阿闻）",
+  },
+];
+
+export const CAPTION_PRESETS = [
+  {
+    id: "clean-bottom",
+    name: "底部简洁条",
+  },
+  {
+    id: "glass-box",
+    name: "玻璃字幕框",
+  },
+  {
+    id: "contrast-bold",
+    name: "高对比加粗",
+  },
+];
+
+export const VIDEO_EXPORT_MODES = [
+  {
+    id: "compatible",
+    name: "兼容导出（Windows 7 稳定）",
+    description: "最终整片重编码，速度较慢，但播放兼容性最好。",
+  },
+  {
+    id: "fast",
+    name: "快速导出（微调优先）",
+    description: "最终合并不二次编码，速度更快；旧播放器兼容性需实测。",
+  },
+];
+
+export const DEFAULT_VIDEO_EXPORT_MODE = "compatible";
+
+export const NARRATION_REVIEW_STATUS = {
+  DRAFT: "draft",
+  EDITED: "edited",
+  APPROVED: "approved",
+};
+
+export const EXTRACTION_TRACKS = {
+  CONTENT: "pptx-content",
+  VISUAL: "ppt-origin-visual",
+};
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function cleanupTitle(title) {
+  return String(title).replace(/\s+/g, " ").trim();
+}
+
+function normalizeComparableText(value) {
+  return String(value)
+    .replace(/\s+/g, "")
+    .replace(/[《》〈〉「」『』【】〔〕()（）:：,，.。;；、\-—_]/g, "")
+    .trim();
+}
+
+function normalizeNarrationWhitespace(value) {
+  return String(value).replace(/\s+/g, " ").trim();
+}
+
+function unique(items) {
+  return items.filter((item, index) => item && item !== items[index - 1]);
+}
+
+function buildContentTrackFromDeck(deck, options = {}) {
+  const slides = Array.isArray(deck?.slides) ? deck.slides : [];
+  const notesSlides = slides.filter((slide) => (Array.isArray(slide.notesItems) ? slide.notesItems.length : 0) > 0).length;
+  return {
+    id: EXTRACTION_TRACKS.CONTENT,
+    strategy: "pptx-xml",
+    label: "原始 PPTX XML",
+    summary: notesSlides > 0 ? `已从原始 PPTX 提取 ${slides.length} 页文本，含 ${notesSlides} 页备注。` : `已从原始 PPTX 提取 ${slides.length} 页文本。`,
+    status: slides.length > 0 ? "ready" : "idle",
+    slideCount: slides.length,
+    notesSlides,
+    approximate: false,
+    sourceFileName: options.sourceFileName ?? deck?.fileName ?? "",
+  };
+}
+
+export function buildPendingVisualTrack(options = {}) {
+  return {
+    id: EXTRACTION_TRACKS.VISUAL,
+    strategy: "native-preview",
+    label: "原页快照待生成",
+    summary: "画面轨会单独生成原页快照，不参与口播稿内容提取。",
+    status: "pending",
+    engine: "",
+    engineLabel: "",
+    approximate: true,
+    fallbackLabel: "",
+    warnings: [],
+    sourceFileName: options.sourceFileName || "",
+  };
+}
+
+export function buildVisualTrackFromManifest(manifest, options = {}) {
+  const engineLabel = String(manifest?.engineLabel || manifest?.engine || "原页快照");
+  const approximate = Boolean(manifest?.approximate);
+  return {
+    id: EXTRACTION_TRACKS.VISUAL,
+    strategy: String(manifest?.engine || "native-preview"),
+    label: engineLabel,
+    summary: approximate
+      ? `${engineLabel} 已接管画面轨；当前属于兼容预览，口播稿仍只使用原始 PPTX 文本。`
+      : `${engineLabel} 已接管画面轨；口播稿继续只使用原始 PPTX 文本。`,
+    status: "ready",
+    engine: String(manifest?.engine || ""),
+    engineLabel,
+    approximate,
+    fallbackLabel: String(manifest?.fallbackLabel || ""),
+    warnings: Array.isArray(manifest?.warnings) ? manifest.warnings.map((item) => String(item)) : [],
+    sourceFileName: options.sourceFileName || "",
+  };
+}
+
+function buildSlideContentTrack(sourceSlide) {
+  return {
+    id: EXTRACTION_TRACKS.CONTENT,
+    strategy: "pptx-xml",
+    status: "ready",
+    sourcePath: sourceSlide.sourcePath || "",
+    notesPath: sourceSlide.notesPath || "",
+    paragraphCount: Array.isArray(sourceSlide.sourceParagraphs) ? sourceSlide.sourceParagraphs.length : 0,
+    notesCount: Array.isArray(sourceSlide.notesItems) ? sourceSlide.notesItems.length : 0,
+    approximate: false,
+  };
+}
+
+function buildSlideVisualTrack() {
+  return {
+    id: EXTRACTION_TRACKS.VISUAL,
+    strategy: "native-preview",
+    status: "pending",
+    engine: "",
+    approximate: true,
+  };
+}
+
+function trimSentenceEnding(value) {
+  return value.replace(/[。；;、，,\s]+$/g, "").trim();
+}
+
+function inferSceneLabel(title) {
+  if (/目标|原则/.test(title)) {
+    return "目标拆解";
+  }
+  if (/标准|规范|要求/.test(title)) {
+    return "制度说明";
+  }
+  if (/方案|概述|介绍/.test(title)) {
+    return "方案介绍";
+  }
+  if (/风险|禁令|问题/.test(title)) {
+    return "风险提醒";
+  }
+  return "要点讲解";
+}
+
+function inferVisualHint(title, points) {
+  if (/标准|规范|要求/.test(title)) {
+    return "强调对照表与关键规则";
+  }
+  if (/目标/.test(title)) {
+    return "聚焦三到四个结论型关键词";
+  }
+  if (points.length >= 4) {
+    return "拆成分栏卡片，突出重点条目";
+  }
+  return "保留课件原意，适当加入镜头停顿";
+}
+
+function voiceLead(voiceId) {
+  switch (voiceId) {
+    case "qingyan":
+      return "我们一起快速看一下";
+    case "jingbo":
+      return "这一页建议重点关注";
+    default:
+      return "这一页主要讲的是";
+  }
+}
+
+function inferNarrationFocus(slide) {
+  const title = cleanupTitle(slide.title);
+  const sceneLabel = slide.sceneLabel || inferSceneLabel(title);
+
+  if (slide.index === 1) {
+    return "cover";
+  }
+  if (sceneLabel === "目标拆解") {
+    return "goal";
+  }
+  if (sceneLabel === "制度说明") {
+    return "standard";
+  }
+  if (sceneLabel === "风险提醒") {
+    return "risk";
+  }
+  return "general";
+}
+
+function formatEnumeratedPoints(points) {
+  const prefixes = ["第一", "第二", "第三", "第四", "第五"];
+  return points
+    .slice(0, prefixes.length)
+    .map((point, index) => `${prefixes[index]}，${point}`)
+    .join("；");
+}
+
+function isTitleEchoText(value, title) {
+  const normalizedValue = normalizeComparableText(value);
+  const normalizedTitle = normalizeComparableText(title);
+  if (!normalizedValue || !normalizedTitle) {
+    return false;
+  }
+
+  if (normalizedValue === normalizedTitle) {
+    return true;
+  }
+
+  const minimumLength = Math.min(normalizedValue.length, normalizedTitle.length);
+  if (minimumLength < 4) {
+    return false;
+  }
+
+  return normalizedValue.startsWith(normalizedTitle) || normalizedTitle.startsWith(normalizedValue);
+}
+
+function buildNarrationIntro(slide, projectTitle, voiceId, focus) {
+  if (focus === "cover") {
+    return `各位同事，大家好。下面结合《${projectTitle}》，把施工现场规范化管理的重点内容做一次简要解读。`;
+  }
+
+  if (focus === "goal") {
+    return "先来看这一页的目标和方向。这一页主要说明我们为什么做，以及最终要把现场管理落实到什么程度。";
+  }
+
+  if (focus === "standard") {
+    return "接下来聚焦这一页的执行标准和落地要求。这一页重点统一执行标准，确保现场做法、检查口径和视觉识别保持一致。";
+  }
+
+  if (focus === "risk") {
+    return "再看这一页的风险提醒。这里主要提醒大家哪些做法容易出问题，哪些要求必须严格遵守。";
+  }
+
+  return `${voiceLead(voiceId)}本页需要现场落实的关键信息。这一页我们把需要执行的内容快速梳理一下。`;
+}
+
+function buildNarrationBody(points, focus, concise) {
+  if (points.length === 0) {
+    if (focus === "cover") {
+      return "后面我会按页面顺序，带大家逐项看清标准、禁令和落地要求。";
+    }
+    return "这一页主要起到过渡和引入作用，先把整体方向建立起来就可以。";
+  }
+
+  if (points.length === 1) {
+    return concise
+      ? `这一页先抓住一个核心点：${points[0]}。`
+      : `这一页先抓住一个核心点，就是${points[0]}。把这一点理解透，后续执行口径就不会跑偏。`;
+  }
+
+  const pointSentence = formatEnumeratedPoints(points);
+  return concise
+    ? `这里重点记住：${pointSentence}。`
+    : `这里建议大家重点记住以下几点：${pointSentence}。`;
+}
+
+function buildNarrationClosing(focus, pointCount, concise) {
+  if (focus === "cover") {
+    return concise ? "我们先建立整体认识，再逐页展开。" : "先建立整体认识，后面再逐页展开执行要求。";
+  }
+
+  if (focus === "goal") {
+    return concise ? "后续动作都围绕这些目标展开。" : "后续所有动作、检查和整改，基本都围绕这几个目标展开。";
+  }
+
+  if (focus === "standard") {
+    return concise
+      ? "现场执行时按这些标准逐项对照即可。"
+      : "现场执行时，建议大家按这些标准逐项对照，避免出现理解不一、做法不一的情况。";
+  }
+
+  if (focus === "risk") {
+    return concise
+      ? "这些地方一旦出错，会直接影响现场规范性。"
+      : "这些地方一旦做错，不仅影响现场规范性，也容易在检查时被直接指出。";
+  }
+
+  if (pointCount <= 1) {
+    return concise ? "后续按这个点继续展开即可。" : "后续落地时，只要围绕这个核心点持续展开就可以。";
+  }
+
+  return concise ? "落地时按这些要点逐项核对。" : "真正落地时，建议大家按这些要点逐项核对，保证动作一致、口径统一。";
+}
+
+export function estimateDurationFromNarration(narration) {
+  const characterCount = narration.replace(/\s+/g, "").length;
+  return clamp(Math.ceil(characterCount / 5), 6, 40);
+}
+
+export function splitNarrationIntoCaptionSegments(narration) {
+  const normalized = normalizeNarrationWhitespace(narration);
+  if (!normalized) {
+    return [];
+  }
+
+  const segments = normalized.match(/[^。！？!?；;]+[。！？!?；;]?/g) ?? [normalized];
+  return segments.map((segment) => segment.trim()).filter(Boolean);
+}
+
+function captionSegmentWeight(text) {
+  const normalized = normalizeNarrationWhitespace(text);
+  const characterCount = Math.max(1, normalized.replace(/\s+/g, "").length);
+  const tail = normalized.at(-1) ?? "";
+
+  if (/[。！？!?]/.test(tail)) {
+    return characterCount + 10;
+  }
+
+  if (/[；;]/.test(tail)) {
+    return characterCount + 6;
+  }
+
+  return characterCount + 2;
+}
+
+export function buildCaptionTimeline(narration, durationSec) {
+  const segments = splitNarrationIntoCaptionSegments(narration);
+  if (segments.length === 0) {
+    return [];
+  }
+
+  const safeDuration = Math.max(0.1, Number(durationSec) || 0);
+  const averageDuration = safeDuration / segments.length;
+  const minimumDuration = Math.min(1.2, Math.max(0.28, averageDuration * 0.45));
+  const weights = segments.map(captionSegmentWeight);
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0) || 1;
+
+  let segmentDurations = weights.map((weight) => (safeDuration * weight) / totalWeight);
+  segmentDurations = segmentDurations.map((value) => Math.max(value, minimumDuration));
+
+  const scaledTotal = segmentDurations.reduce((sum, value) => sum + value, 0) || safeDuration;
+  const scale = safeDuration / scaledTotal;
+  segmentDurations = segmentDurations.map((value) => value * scale);
+
+  let cursor = 0;
+  return segments.map((text, index) => {
+    const startSec = cursor;
+    const endSec =
+      index === segments.length - 1 ? safeDuration : Math.min(safeDuration, cursor + segmentDurations[index]);
+    cursor = endSec;
+    return {
+      text,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+export function getCaptionTextAtTime(narration, durationSec, elapsedSec) {
+  const timeline = buildCaptionTimeline(narration, durationSec);
+  if (timeline.length === 0) {
+    return "";
+  }
+
+  const safeElapsed = Math.max(0, Number(elapsedSec) || 0);
+  const activeSegment =
+    timeline.find((segment, index) => safeElapsed < segment.endSec || index === timeline.length - 1) ?? timeline[0];
+  return activeSegment.text;
+}
+
+export function generateNarration(slide, projectTitle, options = {}) {
+  const points = unique(slide.bodyPoints)
+    .slice(0, 5)
+    .map(trimSentenceEnding)
+    .filter(Boolean)
+    .filter((point) => !isTitleEchoText(point, slide.title));
+  const focus = inferNarrationFocus(slide);
+  const concise = options.concise === true;
+  const intro = buildNarrationIntro(slide, projectTitle, options.voiceId, focus);
+  const body = buildNarrationBody(points, focus, concise);
+  const closing = buildNarrationClosing(focus, points.length, concise);
+
+  return [intro, body, closing].filter(Boolean).join("");
+}
+
+function ensureNarrationAuditFields(slide) {
+  const now = new Date().toISOString();
+  slide.narrationSource = slide.narrationSource || "template";
+  slide.narrationProvider = slide.narrationProvider || "local-template";
+  slide.narrationReviewStatus = slide.narrationReviewStatus || NARRATION_REVIEW_STATUS.DRAFT;
+  slide.narrationLocked = Boolean(slide.narrationLocked);
+  slide.narrationEditedAt = slide.narrationEditedAt || "";
+  slide.narrationSavedAt = slide.narrationSavedAt || now;
+  slide.narrationReviewedAt = slide.narrationReviewedAt || "";
+  return slide;
+}
+
+export function markAiNarration(slide, narration, options = {}) {
+  const timestamp = options.timestamp || new Date().toISOString();
+  slide.narration = narration;
+  slide.narrationSource = "ai";
+  slide.narrationProvider = options.provider || "remote-llm";
+  slide.narrationReviewStatus = NARRATION_REVIEW_STATUS.DRAFT;
+  slide.narrationLocked = false;
+  slide.narrationEditedAt = "";
+  slide.narrationSavedAt = timestamp;
+  slide.narrationReviewedAt = "";
+  return ensureNarrationAuditFields(slide);
+}
+
+export function markManualNarrationEdited(slide, narration, options = {}) {
+  const timestamp = options.timestamp || new Date().toISOString();
+  slide.narration = narration;
+  slide.narrationSource = "manual";
+  slide.narrationProvider = options.provider || "human";
+  slide.narrationReviewStatus = NARRATION_REVIEW_STATUS.EDITED;
+  slide.narrationEditedAt = timestamp;
+  slide.narrationReviewedAt = "";
+  return ensureNarrationAuditFields(slide);
+}
+
+export function markManualNarrationApproved(slide, options = {}) {
+  const timestamp = options.timestamp || new Date().toISOString();
+  slide.narrationSource = "manual";
+  slide.narrationProvider = options.provider || "human";
+  slide.narrationReviewStatus = NARRATION_REVIEW_STATUS.APPROVED;
+  slide.narrationLocked = options.locked ?? true;
+  slide.narrationEditedAt = slide.narrationEditedAt || timestamp;
+  slide.narrationSavedAt = timestamp;
+  slide.narrationReviewedAt = timestamp;
+  return ensureNarrationAuditFields(slide);
+}
+
+export function setNarrationLocked(slide, locked) {
+  slide.narrationLocked = Boolean(locked);
+  return ensureNarrationAuditFields(slide);
+}
+
+export function collectNarrationRefinementCandidates(project, options = {}) {
+  const scope = options.scope === "slide" ? "slide" : "all";
+  const slides = Array.isArray(project?.slides) ? project.slides : [];
+  const selectedSlideIndex = Number(options.selectedSlideIndex) || 0;
+
+  if (scope === "slide") {
+    return {
+      slides: [slides[selectedSlideIndex]].filter(Boolean),
+      skippedLockedCount: 0,
+      lockedSlides: [],
+    };
+  }
+
+  const lockedSlides = slides.filter((slide) => slide?.narrationLocked);
+  return {
+    slides: slides.filter((slide) => !slide?.narrationLocked),
+    skippedLockedCount: lockedSlides.length,
+    lockedSlides,
+  };
+}
+
+export function normalizeProjectDraft(project) {
+  if (!project || !Array.isArray(project.slides)) {
+    return project;
+  }
+
+  project.contentSourceFileName = project.contentSourceFileName || project.sourceFileName || "";
+  project.visualSourceFileName = project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName || "";
+  project.qwenFixedVoice = project.qwenFixedVoice || "";
+  project.videoExportMode = VIDEO_EXPORT_MODES.some((mode) => mode.id === project.videoExportMode)
+    ? project.videoExportMode
+    : DEFAULT_VIDEO_EXPORT_MODE;
+  project.contentTrack = project.contentTrack || buildContentTrackFromDeck(project, { sourceFileName: project.contentSourceFileName });
+  project.visualTrack = project.visualTrack || buildPendingVisualTrack({ sourceFileName: project.visualSourceFileName });
+  project.slides.forEach((slide) => {
+    slide.bodyPoints = Array.isArray(slide.bodyPoints) ? slide.bodyPoints : [];
+    slide.sourceParagraphs = Array.isArray(slide.sourceParagraphs) ? slide.sourceParagraphs : [];
+    slide.notesItems = Array.isArray(slide.notesItems) ? slide.notesItems : [];
+    slide.rawText = slide.rawText || slide.sourceParagraphs.join("\n") || "";
+    slide.notesText = slide.notesText || slide.notesItems.join("\n") || "";
+    slide.notesPath = slide.notesPath || "";
+    slide.contentTrack = slide.contentTrack || buildSlideContentTrack(slide);
+    slide.visualTrack = slide.visualTrack || buildSlideVisualTrack();
+    ensureNarrationAuditFields(slide);
+  });
+
+  return project;
+}
+
+export function createSlideDraft(sourceSlide, projectTitle, voiceId) {
+  const isCoverSlide = sourceSlide.index === 1 && sourceSlide.bodyPoints.length === 0;
+  const slide = {
+    id: sourceSlide.id,
+    index: sourceSlide.index,
+    title: cleanupTitle(sourceSlide.title),
+    bodyPoints: unique(sourceSlide.bodyPoints.map(cleanupTitle)).slice(0, 24),
+    sourceParagraphs: Array.isArray(sourceSlide.sourceParagraphs)
+      ? unique(sourceSlide.sourceParagraphs.map(cleanupTitle)).slice(0, 32)
+      : [],
+    sourcePath: sourceSlide.sourcePath,
+    rawText: sourceSlide.rawText,
+    notesItems: Array.isArray(sourceSlide.notesItems) ? unique(sourceSlide.notesItems.map(cleanupTitle)).slice(0, 24) : [],
+    notesText: sourceSlide.notesText || "",
+    notesPath: sourceSlide.notesPath || "",
+    contentTrack: buildSlideContentTrack(sourceSlide),
+    visualTrack: buildSlideVisualTrack(),
+    sceneLabel: isCoverSlide ? "方案介绍" : inferSceneLabel(sourceSlide.title),
+    transition: "淡入切换",
+    visualHint: isCoverSlide
+      ? "封面页停留后切入讲解，保留主题信息"
+      : inferVisualHint(sourceSlide.title, sourceSlide.bodyPoints),
+  };
+
+  markAiNarration(slide, generateNarration(slide, projectTitle, { voiceId }), {
+    provider: "local-template",
+  });
+  slide.narrationSource = "template";
+  slide.durationSec = estimateDurationFromNarration(slide.narration);
+  return ensureNarrationAuditFields(slide);
+}
+
+export function buildProjectFromDeck(deck, options = {}) {
+  const projectTitle = cleanupTitle(deck.deckTitle || options.sourceFileName || "未命名项目");
+  const voiceId = "ranran";
+  const slides = deck.slides.map((slide) => createSlideDraft(slide, projectTitle, voiceId));
+  const contentSourceFileName = options.sourceFileName ?? deck.fileName;
+  const visualSourceFileName = options.visualSourceFileName || contentSourceFileName;
+  const visualTrack =
+    options.visualTrack ||
+    buildPendingVisualTrack({
+      sourceFileName: visualSourceFileName,
+    });
+
+  return normalizeProjectDraft({
+    id: `project-${Date.now()}`,
+    title: projectTitle,
+    displayTitle: `${projectTitle}解读`,
+    sourceFileName: contentSourceFileName,
+    contentSourceFileName,
+    visualSourceFileName,
+    contentTrack: deck.contentTrack || buildContentTrackFromDeck(deck, { sourceFileName: contentSourceFileName }),
+    visualTrack,
+    voiceId,
+    qwenFixedVoice: "",
+    captionStyleId: "clean-bottom",
+    videoExportMode: DEFAULT_VIDEO_EXPORT_MODE,
+    subtitleEnabled: true,
+    autoNarration: true,
+    createdAt: new Date().toISOString(),
+    slides,
+  });
+}
+
+export function recalculateProjectDurations(project) {
+  project.slides.forEach((slide) => {
+    slide.durationSec = estimateDurationFromNarration(slide.narration);
+  });
+  return project;
+}
+
+export function buildRenderPlan(project) {
+  const totalDurationSec = project.slides.reduce((sum, slide) => sum + slide.durationSec, 0);
+
+  return {
+    version: 1,
+    sourceFileName: project.sourceFileName,
+    project: {
+      id: project.id,
+      title: project.title,
+      displayTitle: project.displayTitle,
+      createdAt: project.createdAt,
+      renderMode: "ppt-origin-frame",
+      contentSourceFileName: project.contentSourceFileName || project.sourceFileName,
+      visualSourceFileName: project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName,
+      voiceId: project.voiceId,
+      qwenFixedVoice: project.qwenFixedVoice || "",
+      captionStyleId: project.captionStyleId,
+      videoExportMode: project.videoExportMode || DEFAULT_VIDEO_EXPORT_MODE,
+      subtitleEnabled: project.subtitleEnabled,
+      contentTrack: project.contentTrack,
+      visualTrack: project.visualTrack,
+    },
+    slides: project.slides.map((slide, index) => ({
+      slideId: slide.id,
+      order: index + 1,
+      title: slide.title,
+      durationSec: slide.durationSec,
+      transition: slide.transition,
+      sceneLabel: slide.sceneLabel,
+      visualHint: slide.visualHint,
+      narration: slide.narration,
+      narrationSource: slide.narrationSource,
+      narrationProvider: slide.narrationProvider,
+      narrationReviewStatus: slide.narrationReviewStatus,
+      narrationLocked: slide.narrationLocked,
+      rawText: slide.rawText,
+      notesText: slide.notesText,
+      sourceParagraphs: slide.sourceParagraphs,
+      contentTrack: slide.contentTrack,
+      visualTrack: slide.visualTrack,
+      captionSegments: buildCaptionTimeline(slide.narration, slide.durationSec),
+      bodyPoints: slide.bodyPoints,
+    })),
+    totals: {
+      slideCount: project.slides.length,
+      totalDurationSec,
+    },
+    pipeline: [
+      "pptx-content-extract",
+      "ppt-origin-visual-extract",
+      "narration-edit",
+      "tts-render",
+      "subtitle-compose",
+      "video-render",
+    ],
+  };
+}
+
+export function formatDuration(totalSeconds) {
+  const rounded = Math.max(0, Math.round(totalSeconds));
+  const minutes = String(Math.floor(rounded / 60)).padStart(2, "0");
+  const seconds = String(rounded % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
+function toSrtTime(totalSeconds) {
+  const milliseconds = Math.round(totalSeconds * 1000);
+  const hours = String(Math.floor(milliseconds / 3600000)).padStart(2, "0");
+  const minutes = String(Math.floor((milliseconds % 3600000) / 60000)).padStart(2, "0");
+  const seconds = String(Math.floor((milliseconds % 60000) / 1000)).padStart(2, "0");
+  const millis = String(milliseconds % 1000).padStart(3, "0");
+  return `${hours}:${minutes}:${seconds},${millis}`;
+}
+
+export function generateSrtCaptions(project) {
+  let cursor = 0;
+  let blockIndex = 1;
+
+  return project.slides
+    .flatMap((slide) => {
+      const timeline = buildCaptionTimeline(slide.narration, slide.durationSec);
+      const segments =
+        timeline.length > 0
+          ? timeline
+          : [
+              {
+                text: slide.narration,
+                startSec: 0,
+                endSec: slide.durationSec,
+              },
+            ];
+
+      const blocks = segments.map((segment) => {
+        const start = toSrtTime(cursor + segment.startSec);
+        const end = toSrtTime(cursor + segment.endSec);
+        const block = `${blockIndex}\n${start} --> ${end}\n${segment.text}\n`;
+        blockIndex += 1;
+        return block;
+      });
+
+      cursor += slide.durationSec;
+      return blocks;
+    })
+    .join("\n");
+}

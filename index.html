@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PPT 转视频工作台</title>
+    <link
+      rel="icon"
+      href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="24" fill="%23122122"/><text x="50" y="60" font-size="48" text-anchor="middle" fill="%23fff8ef" font-family="Arial">P</text></svg>'
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "fflate": "./node_modules/fflate/esm/browser.js",
+          "pptxtojson": "./node_modules/pptxtojson/dist/index.js",
+          "html-to-image": "./node_modules/html-to-image/es/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
