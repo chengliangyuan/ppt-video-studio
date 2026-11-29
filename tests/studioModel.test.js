@@ -1,0 +1,225 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  buildCaptionTimeline,
+  buildProjectFromDeck,
+  buildRenderPlan,
+  collectNarrationRefinementCandidates,
+  estimateDurationFromNarration,
+  formatDuration,
+  generateNarration,
+  getCaptionTextAtTime,
+  generateSrtCaptions,
+  markAiNarration,
+  markManualNarrationApproved,
+  markManualNarrationEdited,
+  NARRATION_REVIEW_STATUS,
+  normalizeProjectDraft,
+  splitNarrationIntoCaptionSegments,
+  VIDEO_EXPORT_MODES,
+} from "../src/studioModel.js";
+
+const sampleDeck = {
+  fileName: "sample.pptx",
+  deckTitle: "示例课程与学习资料整理",
+  slides: [
+    {
+      id: "slide-1",
+      index: 1,
+      title: "示例课程与学习资料整理",
+      bodyPoints: [],
+      rawText: "",
+      sourcePath: "ppt/slides/slide1.xml",
+    },
+    {
+      id: "slide-2",
+      index: 2,
+      title: "核心目标",
+      bodyPoints: ["实现资料分类管理", "规范资料命名", "统一文件编号规则"],
+      rawText: "",
+      sourcePath: "ppt/slides/slide2.xml",
+    },
+  ],
+};
+
+test("buildProjectFromDeck creates editable slide drafts with narration", () => {
+  const project = buildProjectFromDeck(sampleDeck, {
+    sourceFileName: sampleDeck.fileName,
+    visualSourceFileName: "sample.pdf",
+    visualTrack: {
+      id: "ppt-origin-visual",
+      strategy: "uploaded-pdf",
+      label: "用户上传 PDF 原稿",
+      summary: "PDF 已接管画面轨。",
+      status: "ready",
+      engine: "uploaded-pdf",
+      engineLabel: "用户上传 PDF 原稿",
+      approximate: false,
+      fallbackLabel: "",
+      warnings: [],
+      sourceFileName: "sample.pdf",
+    },
+  });
+
+  assert.equal(project.title, sampleDeck.deckTitle);
+  assert.equal(project.slides.length, 2);
+  assert.equal(project.qwenFixedVoice, "");
+  assert.equal(project.videoExportMode, "compatible");
+  assert.equal(project.contentSourceFileName, "sample.pptx");
+  assert.equal(project.visualSourceFileName, "sample.pdf");
+  assert.equal(project.contentTrack.strategy, "pptx-xml");
+  assert.equal(project.visualTrack.strategy, "uploaded-pdf");
+  assert.match(project.slides[0].narration, /简要解读/);
+  assert.equal(project.slides[1].sceneLabel, "目标拆解");
+  assert.match(project.slides[1].narration, /以下几点/);
+  assert.equal(project.slides[1].contentTrack.strategy, "pptx-xml");
+  assert.equal(project.visualTrack.sourceFileName, "sample.pdf");
+  assert.equal(project.slides[1].visualTrack.status, "pending");
+});
+
+test("buildRenderPlan summarizes the whole render task", () => {
+  const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
+  const plan = buildRenderPlan(project);
+
+  assert.equal(plan.totals.slideCount, 2);
+  assert(plan.totals.totalDurationSec > 0);
+  assert.equal(plan.project.renderMode, "ppt-origin-frame");
+  assert.equal(plan.project.contentSourceFileName, "sample.pptx");
+  assert.equal(plan.project.visualSourceFileName, "sample.pptx");
+  assert.equal(plan.project.qwenFixedVoice, "");
+  assert.equal(plan.project.videoExportMode, "compatible");
+  assert.equal(plan.project.contentTrack.strategy, "pptx-xml");
+  assert.equal(plan.project.visualTrack.strategy, "native-preview");
+  assert.equal(plan.pipeline[0], "pptx-content-extract");
+  assert.equal(plan.pipeline[1], "ppt-origin-visual-extract");
+  assert.equal(plan.pipeline.at(-1), "video-render");
+});
+
+test("generateSrtCaptions creates sequential subtitle blocks", () => {
+  const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
+  const srt = generateSrtCaptions(project);
+
+  assert.match(srt, /^1/m);
+  assert.match(srt, /-->/);
+  assert.match(srt, /各位同事，大家好。/);
+});
+
+test("formatDuration and estimateDurationFromNarration keep runtime readable", () => {
+  assert.equal(formatDuration(75), "01:15");
+  assert.equal(estimateDurationFromNarration("这是一段二十个字左右的说明文案，用来估算时长。") >= 6, true);
+});
+
+test("caption segments split narration into sentence-level chunks", () => {
+  const narration = "各位同事，大家好。接下来为大家解读方案。本页重点包括标准更新；资料分类；资料检查要求。";
+  assert.deepEqual(splitNarrationIntoCaptionSegments(narration), [
+    "各位同事，大家好。",
+    "接下来为大家解读方案。",
+    "本页重点包括标准更新；",
+    "资料分类；",
+    "资料检查要求。",
+  ]);
+});
+
+test("caption timeline and caption lookup follow elapsed time", () => {
+  const timeline = buildCaptionTimeline("第一句。第二句。第三句。", 9);
+
+  assert.equal(timeline.length, 3);
+  assert.equal(Math.round(timeline.at(-1).endSec), 9);
+  assert.equal(getCaptionTextAtTime("第一句。第二句。第三句。", 9, 0.5), "第一句。");
+  assert.equal(getCaptionTextAtTime("第一句。第二句。第三句。", 9, 4), "第二句。");
+  assert.equal(getCaptionTextAtTime("第一句。第二句。第三句。", 9, 8.5), "第三句。");
+});
+
+test("generateNarration produces a polished training-style script", () => {
+  const narration = generateNarration(
+    {
+      id: "slide-3",
+      index: 3,
+      title: "学习资料规范",
+      bodyPoints: ["学习资料规范", "区分纸质与电子资料", "避免重复编号", "保持颜色和用途一致"],
+      sceneLabel: "制度说明",
+    },
+    "示例课程与学习资料整理",
+    { voiceId: "ranran" },
+  );
+
+  assert.doesNotMatch(narration, /学习资料规范/);
+  assert.match(narration, /统一执行标准/);
+  assert.match(narration, /第一，区分纸质与电子资料/);
+  assert.match(narration, /现场执行时/);
+});
+
+test("manual narration save flow tracks edited and approved states", () => {
+  const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
+  const slide = project.slides[1];
+
+  markManualNarrationEdited(slide, "这是人工修改后的讲稿。");
+  assert.equal(slide.narrationSource, "manual");
+  assert.equal(slide.narrationReviewStatus, NARRATION_REVIEW_STATUS.EDITED);
+  assert.equal(slide.narrationLocked, false);
+
+  markManualNarrationApproved(slide);
+  assert.equal(slide.narrationReviewStatus, NARRATION_REVIEW_STATUS.APPROVED);
+  assert.equal(slide.narrationLocked, true);
+  assert.match(slide.narrationReviewedAt, /T/);
+});
+
+test("normalizeProjectDraft backfills narration audit fields for older drafts", () => {
+  const legacyDraft = {
+    slides: [
+      {
+        id: "slide-legacy",
+        narration: "旧稿",
+      },
+    ],
+  };
+
+  normalizeProjectDraft(legacyDraft);
+  assert.equal(legacyDraft.slides[0].narrationSource, "template");
+  assert.equal(legacyDraft.slides[0].narrationReviewStatus, NARRATION_REVIEW_STATUS.DRAFT);
+  assert.equal(legacyDraft.contentSourceFileName, "");
+  assert.equal(legacyDraft.visualSourceFileName, "");
+  assert.equal(legacyDraft.qwenFixedVoice, "");
+  assert.equal(legacyDraft.videoExportMode, "compatible");
+  assert.equal(legacyDraft.contentTrack.strategy, "pptx-xml");
+  assert.equal(legacyDraft.visualTrack.strategy, "native-preview");
+});
+
+test("video export modes include fast and compatible choices", () => {
+  assert.deepEqual(
+    VIDEO_EXPORT_MODES.map((mode) => mode.id),
+    ["compatible", "fast"],
+  );
+});
+
+test("ai narration rewrite unlocks slides for fresh review", () => {
+  const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
+  const slide = project.slides[0];
+
+  markManualNarrationApproved(slide);
+  markAiNarration(slide, "这是 AI 重新生成的版本。", { provider: "deepseek" });
+
+  assert.equal(slide.narrationSource, "ai");
+  assert.equal(slide.narrationProvider, "deepseek");
+  assert.equal(slide.narrationReviewStatus, NARRATION_REVIEW_STATUS.DRAFT);
+  assert.equal(slide.narrationLocked, false);
+});
+
+test("collectNarrationRefinementCandidates skips locked slides for batch refinement", () => {
+  const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
+  markManualNarrationApproved(project.slides[0]);
+
+  const batchSelection = collectNarrationRefinementCandidates(project, { scope: "all" });
+  assert.equal(batchSelection.slides.length, 1);
+  assert.equal(batchSelection.slides[0].id, "slide-2");
+  assert.equal(batchSelection.skippedLockedCount, 1);
+
+  const singleSelection = collectNarrationRefinementCandidates(project, {
+    scope: "slide",
+    selectedSlideIndex: 0,
+  });
+  assert.equal(singleSelection.slides.length, 1);
+  assert.equal(singleSelection.slides[0].id, "slide-1");
+  assert.equal(singleSelection.skippedLockedCount, 0);
+});
