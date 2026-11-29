@@ -128,7 +128,7 @@ export async function synthesizeCustomSentence({
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error || "网络异常");
-    throw new Error(`自定义 TTS 请求失败（${req.endpoint}）：${detail}。请检查服务是否启动，或切换回千问/Edge 语音引擎。`);
+    throw new Error(`自定义 TTS 请求失败（${req.endpoint}）：${detail}。请检查服务是否启动，或切换为 Edge / Azure 语音引擎。`);
   }
 
   if (!response.ok) {

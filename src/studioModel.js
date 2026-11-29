@@ -1,54 +1,11 @@
-export const VOICE_PRESETS = [
-  {
-    id: "ranran",
-    name: "超自然-燃燃",
-    tone: "清晰、稳重、适合培训讲解",
-    sayVoice: "Tingting",
-    speechRate: 188,
-    qwenVoice: "Elias",
-    qwenInstructions: "请用自然、稳重、有人情味的企业培训讲解口吻朗读，像经验丰富的现场培训讲师面对面说明，语速自然，停顿清晰，不要过度播音腔。",
-  },
-  {
-    id: "qingyan",
-    name: "轻演-知秋",
-    tone: "偏讲师口吻，适合课程拆解",
-    sayVoice: "Tingting",
-    speechRate: 210,
-    qwenVoice: "Elias",
-    qwenInstructions: "请用轻快、亲切、比较有交流感的中文讲解口吻朗读，像年轻讲师在做课程拆解，语气自然，不要夸张表演。",
-  },
-  {
-    id: "jingbo",
-    name: "专业-景柏",
-    tone: "偏企业汇报，适合制度说明",
-    sayVoice: "Tingting",
-    speechRate: 172,
-    qwenVoice: "Neil",
-    qwenInstructions: "请用专业、沉稳、清晰的中文制度宣讲口吻朗读，像资深讲师在做企业规范说明，语速稍慢，重点清楚，但不要过于生硬。",
-  },
-];
-
-export const QWEN_VOICE_OPTIONS = [
-  {
-    id: "",
-    name: "跟随声音风格",
-  },
-  {
-    id: "Elias",
-    name: "固定 Elias（墨讲师）",
-  },
-  {
-    id: "Neil",
-    name: "固定 Neil（阿闻）",
-  },
-];
-
 export const TTS_PROVIDER_OPTIONS = [
   { id: "", name: "跟随全局设置" },
-  { id: "qwen", name: "千问（阿里云百炼）" },
-  { id: "edge", name: "Edge（免费微软神经语音）" },
+  { id: "edge", name: "Edge 免费" },
+  { id: "azure", name: "Azure Speech（微软官方）" },
   { id: "custom", name: "自定义（OpenAI 兼容）" },
 ];
+
+export const DEFAULT_EDGE_TTS_VOICE = "zh-CN-XiaoxiaoNeural";
 
 export const EDGE_TTS_VOICES = [
   { id: "zh-CN-XiaoxiaoNeural", name: "晓晓（温暖自然女声）" },
@@ -564,12 +521,14 @@ export function normalizeProjectDraft(project) {
 
   project.contentSourceFileName = project.contentSourceFileName || project.sourceFileName || "";
   project.visualSourceFileName = project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName || "";
-  project.qwenFixedVoice = project.qwenFixedVoice || "";
-  project.ttsProvider = ["", "qwen", "edge", "custom"].includes(String(project.ttsProvider || "").trim().toLowerCase())
-    ? String(project.ttsProvider || "").trim().toLowerCase()
-    : "";
-  project.edgeVoice = String(project.edgeVoice || "").trim();
+  const rawTtsProvider = String(project.ttsProvider || "").trim().toLowerCase();
+  const hadLegacyQwen =
+    rawTtsProvider === "qwen" || Boolean(project.voiceId) || Boolean(project.qwenFixedVoice);
+  project.ttsProvider = ["", "edge", "azure", "custom"].includes(rawTtsProvider) ? rawTtsProvider : "";
+  project.edgeVoice = String(project.edgeVoice || "").trim() || (hadLegacyQwen ? DEFAULT_EDGE_TTS_VOICE : "");
   project.customTtsVoice = String(project.customTtsVoice || "").trim();
+  delete project.voiceId;
+  delete project.qwenFixedVoice;
   project.narrationTemplate = NARRATION_TEMPLATES.some((item) => item.id === project.narrationTemplate)
     ? project.narrationTemplate
     : DEFAULT_NARRATION_TEMPLATE;
@@ -653,8 +612,7 @@ export function createSlideDraft(sourceSlide, projectTitle, voiceId) {
 
 export function buildProjectFromDeck(deck, options = {}) {
   const projectTitle = cleanupTitle(deck.deckTitle || options.sourceFileName || "未命名项目");
-  const voiceId = "ranran";
-  const slides = deck.slides.map((slide) => createSlideDraft(slide, projectTitle, voiceId));
+  const slides = deck.slides.map((slide) => createSlideDraft(slide, projectTitle));
   const contentSourceFileName = options.sourceFileName ?? deck.fileName;
   const visualSourceFileName = options.visualSourceFileName || contentSourceFileName;
   const visualTrack =
@@ -672,8 +630,6 @@ export function buildProjectFromDeck(deck, options = {}) {
     visualSourceFileName,
     contentTrack: deck.contentTrack || buildContentTrackFromDeck(deck, { sourceFileName: contentSourceFileName }),
     visualTrack,
-    voiceId,
-    qwenFixedVoice: "",
     ttsProvider: "",
     edgeVoice: "",
     customTtsVoice: "",
@@ -719,8 +675,6 @@ export function buildRenderPlan(project) {
       renderMode: "ppt-origin-frame",
       contentSourceFileName: project.contentSourceFileName || project.sourceFileName,
       visualSourceFileName: project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName,
-      voiceId: project.voiceId,
-      qwenFixedVoice: project.qwenFixedVoice || "",
       ttsProvider: project.ttsProvider || "",
       edgeVoice: project.edgeVoice || "",
       customTtsVoice: project.customTtsVoice || "",

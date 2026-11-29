@@ -3,15 +3,15 @@ import assert from "node:assert/strict";
 
 import { buildCompletedProjectSummary, buildDraftSnapshotRecordId, sortCompletedProjects } from "../src/projectLibrary.js";
 
-test("buildCompletedProjectSummary summarizes completed project metadata", () => {
+test("buildCompletedProjectSummary summarizes completed project metadata and normalizes legacy qwen provider", () => {
   const summary = buildCompletedProjectSummary(
     {
       libraryEntryId: "completed-1",
       title: "示例课程与学习资料整理",
       displayTitle: "示例课程与学习资料整理解读",
       sourceFileName: "示例课程与学习资料整理.pptx",
-      voiceId: "jingbo",
-      qwenFixedVoice: "Neil",
+      ttsProvider: "edge",
+      edgeVoice: "zh-CN-YunyangNeural",
       slides: [
         { durationSec: 18 },
         { durationSec: 22 },
@@ -29,9 +29,21 @@ test("buildCompletedProjectSummary summarizes completed project metadata", () =>
   assert.equal(summary.id, "completed-1");
   assert.equal(summary.slideCount, 2);
   assert.equal(summary.totalDurationSec, 40);
-  assert.equal(summary.voiceId, "jingbo");
-  assert.equal(summary.qwenFixedVoice, "Neil");
+  assert.equal(summary.ttsProvider, "edge");
+  assert.equal(summary.edgeVoice, "zh-CN-YunyangNeural");
+  assert.equal("voiceId" in summary, false);
+  assert.equal("qwenFixedVoice" in summary, false);
   assert.equal(summary.videoFileName, "示例课程与学习资料整理.mp4");
+
+  const legacySummary = buildCompletedProjectSummary({
+    id: "legacy-1",
+    ttsProvider: "qwen",
+    voiceId: "jingbo",
+    qwenFixedVoice: "Neil",
+    slides: [{ durationSec: 10 }],
+  });
+  assert.equal(legacySummary.ttsProvider, "");
+  assert.equal(legacySummary.edgeVoice, "");
 });
 
 test("sortCompletedProjects keeps newest project first", () => {

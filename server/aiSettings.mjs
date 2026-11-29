@@ -12,9 +12,8 @@ const fields = {
   deepseekReasoningEffort: "DEEPSEEK_REASONING_EFFORT",
   qwenTextModel: "QWEN_TEXT_MODEL",
   qwenVlModel: "QWEN_VL_MODEL",
-  qwenTtsModel: "QWEN_TTS_MODEL",
-  qwenTtsVoice: "QWEN_TTS_VOICE",
-  qwenTtsInstructions: "QWEN_TTS_INSTRUCTIONS",
+  azureKey: "AZURE_SPEECH_KEY",
+  azureRegion: "AZURE_SPEECH_REGION",
   ttsProvider: "TTS_PROVIDER",
   edgeTtsVoice: "EDGE_TTS_VOICE",
   edgeTtsRate: "EDGE_TTS_RATE",
@@ -28,8 +27,8 @@ const fields = {
   visionScriptEnabled: "VISION_SCRIPT_ENABLED",
   visionMinTextLength: "VISION_MIN_TEXT_LENGTH",
 };
-const secretFields = new Set(["deepseekApiKey", "dashscopeApiKey", "customTtsApiKey"]);
-const multilineFields = new Set(["qwenTtsInstructions", "narrationCustomPrompt"]);
+const secretFields = new Set(["deepseekApiKey", "dashscopeApiKey", "azureKey", "customTtsApiKey"]);
+const multilineFields = new Set(["narrationCustomPrompt"]);
 
 export function createAiSettingsStore(directory = process.env.PPT_VIDEO_STUDIO_CONFIG_DIR || path.join(homedir(), ".config", "ppt-video-studio")) {
   const filePath = path.join(directory, "settings.json");
@@ -42,11 +41,15 @@ export function createAiSettingsStore(directory = process.env.PPT_VIDEO_STUDIO_C
   }
 
   function publicSettings() {
-    const { deepseekApiKey, dashscopeApiKey, customTtsApiKey, ...visible } = getAiConfig();
+    const { deepseekApiKey, dashscopeApiKey, azureKey, customTtsApiKey, ...visible } = getAiConfig();
+    const azureConfigured = Boolean(azureKey);
+    const azureReady = Boolean(azureKey && /^[a-z0-9][a-z0-9-]{1,31}$/u.test(String(visible.azureRegion || "")));
     return {
       ...visible,
       deepseekConfigured: Boolean(deepseekApiKey),
       qwenConfigured: Boolean(dashscopeApiKey),
+      azureConfigured,
+      azureReady,
       customTtsApiKeyConfigured: Boolean(customTtsApiKey),
     };
   }
@@ -57,6 +60,9 @@ export function createAiSettingsStore(directory = process.env.PPT_VIDEO_STUDIO_C
       const settings = {};
       for (const key of Object.keys(fields)) {
         if (typeof parsed[key] === "string") settings[key] = parsed[key];
+      }
+      if (String(settings.ttsProvider || "").trim().toLowerCase() === "qwen") {
+        delete settings.ttsProvider;
       }
       await fs.chmod(filePath, 0o600);
       activate(settings);
@@ -82,8 +88,12 @@ export function createAiSettingsStore(directory = process.env.PPT_VIDEO_STUDIO_C
       if (isMultiline && /\0/u.test(value)) throw new Error("设置不能包含空字符。");
       next[key] = value;
     }
+    if (String(next.ttsProvider || "").trim().toLowerCase() === "qwen") {
+      delete next.ttsProvider;
+    }
     if (patch.clearDeepseekKey === true) delete next.deepseekApiKey;
     if (patch.clearQwenKey === true) delete next.dashscopeApiKey;
+    if (patch.clearAzureKey === true) delete next.azureKey;
     if (patch.clearCustomTtsKey === true) delete next.customTtsApiKey;
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = path.join(directory, `.settings-${randomUUID()}.tmp`);

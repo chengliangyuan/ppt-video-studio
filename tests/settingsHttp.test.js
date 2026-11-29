@@ -30,11 +30,17 @@ test("settings HTTP flow persists without exposing secrets or contacting provide
     method: "POST", headers: { "Content-Type": "application/json", "X-PPT-Studio-Settings": "1", ...extra }, body: JSON.stringify(body),
   });
   assert.equal((await (await fetch(`${base}/api/settings`)).json()).deepseekConfigured, false);
-  const saved = await (await send({ deepseekApiKey: "test-http-secret", qwenTtsModel: "test-model" })).json();
+  assert.equal((await (await fetch(`${base}/api/settings`)).json()).ttsProvider, "edge");
+  const saved = await (await send({ deepseekApiKey: "test-http-secret", azureKey: "azure-http-secret", azureRegion: "eastasia" })).json();
   assert.equal(saved.deepseekConfigured, true);
+  assert.equal(saved.azureConfigured, true);
+  assert.equal(saved.azureReady, true);
+  assert.equal(saved.ttsProvider, "azure");
   const publicBody = await (await fetch(`${base}/api/settings`)).text();
   assert.equal(publicBody.includes("test-http-secret"), false);
+  assert.equal(publicBody.includes("azure-http-secret"), false);
   assert.equal(publicBody.includes("deepseekApiKey"), false);
+  assert.equal(publicBody.includes("azureKey"), false);
   assert.equal((await send({}, { Origin: "https://evil.example" })).status, 403);
   assert.equal((await send({}, { "X-PPT-Studio-Settings": "" })).status, 403);
   assert.equal((await send({ deepseekApiKey: "x".repeat(20000) })).status, 400);
@@ -42,7 +48,10 @@ test("settings HTTP flow persists without exposing secrets or contacting provide
     assert.equal((await fetch(`${base}${url}`)).status, 404);
   }
   assert.equal((await fetch(`${base}/src/apiSettings.js`)).status, 200);
-  const removed = await (await send({ clearDeepseekKey: true })).json();
+  const removed = await (await send({ clearDeepseekKey: true, clearAzureKey: true })).json();
   assert.equal(removed.deepseekConfigured, false);
+  assert.equal(removed.azureConfigured, false);
+  assert.equal(removed.ttsProvider, "edge");
   assert.equal((await fs.readFile(path.join(directory, "settings.json"), "utf8")).includes("test-http-secret"), false);
+  assert.equal((await fs.readFile(path.join(directory, "settings.json"), "utf8")).includes("azure-http-secret"), false);
 });

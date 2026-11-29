@@ -147,6 +147,10 @@ test("HTTP /api/projects supports full CRUD, snapshot persistence, BGM upload/de
   const loaded = await getRes.json();
   assert.equal(loaded.project.title, "跨设备测试课件");
   assert.equal(loaded.project.slides[0].narrationLocked, true);
+  assert.equal(loaded.project.ttsProvider, "");
+  assert.equal(loaded.project.edgeVoice, "zh-CN-XiaoxiaoNeural");
+  assert.equal("voiceId" in loaded.project, false);
+  assert.equal("qwenFixedVoice" in loaded.project, false);
   assert.equal(loaded.snapshots.length, 1);
 
   const pngRes = await fetch(`${base}${loaded.snapshots[0].url}`);

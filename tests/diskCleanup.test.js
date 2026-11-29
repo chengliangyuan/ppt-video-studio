@@ -139,7 +139,7 @@ test("runDiskCleanup cleans cache dirs, logs summary, and NEVER touches projects
   const settingsJson = path.join(configDir, "settings.json");
   await fs.writeFile(projectJson, '{"id":"proj-1"}');
   await fs.writeFile(exportMp4, Buffer.alloc(2048, 7));
-  await fs.writeFile(settingsJson, '{"ttsProvider":"qwen"}');
+  await fs.writeFile(settingsJson, '{"ttsProvider":"edge"}');
   await setFileAgeDays(projectJson, 30, nowMs);
   await setFileAgeDays(exportMp4, 30, nowMs);
   await setFileAgeDays(settingsJson, 30, nowMs);
@@ -167,7 +167,7 @@ test("runDiskCleanup cleans cache dirs, logs summary, and NEVER touches projects
   // Protected user data MUST remain untouched!
   assert.equal(await fs.readFile(projectJson, "utf8"), '{"id":"proj-1"}');
   assert.equal((await fs.stat(exportMp4)).size, 2048);
-  assert.equal(await fs.readFile(settingsJson, "utf8"), '{"ttsProvider":"qwen"}');
+  assert.equal(await fs.readFile(settingsJson, "utf8"), '{"ttsProvider":"edge"}');
   // Fresh preview must remain
   assert.equal(await fs.readFile(freshPrevFile, "utf8"), "{}");
 });

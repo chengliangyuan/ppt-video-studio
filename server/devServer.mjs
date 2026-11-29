@@ -9,18 +9,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import ffmpegPath from "ffmpeg-static";
-import { VOICE_PRESETS, buildCaptionTimeline } from "../src/studioModel.js";
+import { buildCaptionTimeline } from "../src/studioModel.js";
 import {
   NARRATION_REFINE_CONCURRENCY,
   getAiConfig,
   getProviderLabel,
   hasNarrationProvider,
-  hasQwenTts,
   loadLocalEnvFile,
-  refineSlideNarration,
   refineSlidesWithConcurrency,
   reviewProjectNarrations,
-  synthesizeSpeechWithQwen,
 } from "./modelApis.mjs";
 import { createNativePreviewCacheKey, ensureNativePreviewBundle } from "./nativePreview.mjs";
 import { resolveFontAssetStatus, resolveUserFontsDir } from "./fontAssets.mjs";
@@ -65,9 +62,10 @@ import {
   synthesizeSlideBySentence,
 } from "./ttsPipeline.mjs";
 import {
+  DEFAULT_EDGE_TTS_VOICE,
   EDGE_TTS_VOICES,
-  getTtsProvider,
-  resolveEffectiveTtsProviderId,
+  createLockedTtsSession,
+  isAzureTtsAvailable,
   resolveTtsAvailability,
 } from "./tts/index.mjs";
 import {
@@ -142,34 +140,25 @@ async function fileExists(targetPath) {
   }
 }
 
-function getVoiceProfile(voiceId) {
-  return VOICE_PRESETS.find((preset) => preset.id === voiceId) ?? VOICE_PRESETS[0];
-}
+const DEFAULT_NARRATION_VOICE_PROFILE = Object.freeze({
+  tone: "清晰、稳重、适合培训与汇报讲解",
+});
 
-function resolveTtsVoiceProfile(voiceId, options = {}) {
-  const baseProfile = getVoiceProfile(voiceId);
-  const fixedQwenVoice = String(options.qwenFixedVoice || "").trim();
-  const ttsProvider = String(options.ttsProvider || "").trim().toLowerCase();
-  const edgeVoice = String(options.edgeVoice || "").trim();
-  const customTtsVoice = String(options.customTtsVoice || "").trim();
+function resolveTtsVoiceProfile(options = {}) {
+  const rawProvider = String(options?.ttsProvider || "").trim().toLowerCase();
+  const hadLegacyQwen = rawProvider === "qwen" || Boolean(options?.voiceId) || Boolean(options?.qwenFixedVoice);
+  const ttsProvider =
+    rawProvider === "edge" || rawProvider === "azure" || rawProvider === "custom" ? rawProvider : "";
+  const rawEdgeVoice = String(options?.edgeVoice || options?.azureVoice || "").trim();
+  const edgeVoice = rawEdgeVoice || (hadLegacyQwen ? DEFAULT_EDGE_TTS_VOICE : "");
+  const customTtsVoice = String(options?.customTtsVoice || "").trim();
 
-  const resolved = {
-    ...baseProfile,
+  return {
+    ttsProvider,
+    edgeVoice,
+    azureVoice: edgeVoice,
+    customTtsVoice,
   };
-  if (fixedQwenVoice) {
-    resolved.qwenVoice = fixedQwenVoice;
-    resolved.fixedQwenVoice = true;
-  }
-  if (ttsProvider === "qwen" || ttsProvider === "edge" || ttsProvider === "custom") {
-    resolved.ttsProvider = ttsProvider;
-  }
-  if (edgeVoice) {
-    resolved.edgeVoice = edgeVoice;
-  }
-  if (customTtsVoice) {
-    resolved.customTtsVoice = customTtsVoice;
-  }
-  return resolved;
 }
 
 function sanitizeNarrationText(value) {
@@ -179,38 +168,7 @@ function sanitizeNarrationText(value) {
     .trim();
 }
 
-async function synthesizeLocalSaySentenceToFile(sentence, voiceProfile, targetPath) {
-  const tempId = randomUUID().slice(0, 12);
-  const tempTextPath = path.join(tempAudioDir, `${tempId}.txt`);
-  const tempAiffPath = path.join(tempAudioDir, `${tempId}.aiff`);
-
-  await fs.mkdir(tempAudioDir, { recursive: true });
-  await fs.writeFile(tempTextPath, sentence, "utf8");
-  try {
-    await execFileAsync("/usr/bin/say", [
-      "-v",
-      voiceProfile.sayVoice,
-      "-r",
-      String(voiceProfile.speechRate),
-      "-f",
-      tempTextPath,
-      "-o",
-      tempAiffPath,
-    ]);
-    await execFileAsync("/usr/bin/afconvert", [
-      "-f",
-      "m4af",
-      "-d",
-      "aac",
-      tempAiffPath,
-      targetPath,
-    ]);
-  } finally {
-    await Promise.allSettled([fs.unlink(tempTextPath), fs.unlink(tempAiffPath)]);
-  }
-}
-
-async function ensureAudioAsset(slide, voiceProfile, options = {}) {
+async function ensureAudioAsset(slide, lockedSession, options = {}) {
   const narration = sanitizeNarrationText(slide.narration);
   if (!narration) {
     throw new Error(`幻灯片 ${slide.id} 没有可生成语音的文稿。`);
@@ -218,85 +176,46 @@ async function ensureAudioAsset(slide, voiceProfile, options = {}) {
 
   const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
   const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
-  const config = getAiConfig();
-  const effectiveProviderId = resolveEffectiveTtsProviderId(voiceProfile, config);
-  const provider = getTtsProvider(effectiveProviderId);
 
-  if (provider.isAvailable(config)) {
-    const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
+  if (lockedSession.provider.isAvailable(lockedSession.settingsSnapshot)) {
     const asset = await synthesizeSlideBySentence({
       slide: { ...slide, narration },
-      ttsProvider: provider,
-      voiceProfile,
-      settings: config,
+      lockedSession,
       ttsCacheDir,
       generatedAudioDir,
       ffmpegBin: ffmpegPath || "",
       sentencePauseMs,
       slidePauseMs,
+      onLog: options.onLog,
+      onFallback: options.onFallback,
     });
 
     return {
       ...asset,
-      voiceId: voiceProfile.id,
-      voiceName: cacheMeta.voice,
-      speechRate: voiceProfile.speechRate,
+      voiceName: lockedSession.voice,
     };
   }
 
-  if (effectiveProviderId === "qwen" && process.platform === "darwin") {
-    const asset = await synthesizeSlideBySentence({
-      slide: { ...slide, narration },
-      provider: "local-say",
-      model: `say-rate-${voiceProfile.speechRate}`,
-      voice: voiceProfile.sayVoice,
-      instructions: voiceProfile.id,
-      sentenceExtension: ".m4a",
-      ttsCacheDir,
-      generatedAudioDir,
-      ffmpegBin: ffmpegPath || "",
-      sentencePauseMs,
-      slidePauseMs,
-      synthesizeSentenceToFile: (sentence, tempPath) =>
-        synthesizeLocalSaySentenceToFile(sentence, voiceProfile, tempPath),
-    });
-
-    return {
-      ...asset,
-      voiceId: voiceProfile.id,
-      voiceName: voiceProfile.sayVoice,
-      speechRate: voiceProfile.speechRate,
-    };
+  if (lockedSession.providerId === "custom") {
+    throw new Error("当前选择了自定义 TTS 引擎，但尚未配置有效的 Base URL，请在「API 设置」中填写或切换为 Edge / Azure 引擎。");
   }
 
-  if (effectiveProviderId === "custom") {
-    throw new Error("当前选择了自定义 TTS 引擎，但尚未配置有效的 Base URL，请在「API 设置」中填写或切换为 Edge / 千问引擎。");
-  }
-
-  throw new Error(`当前语音引擎（${provider.label}）未配置或不可用，请在「API 设置」中完善配置或切换为 Edge（免费）引擎。`);
+  throw new Error(`当前语音引擎（${lockedSession.providerLabel}）未配置或不可用，请在「API 设置」中完善配置或切换为 Edge 免费引擎。`);
 }
 
-function createTtsJobKey(voiceProfile, slides, options = {}) {
+function createTtsJobKey(lockedSession, slides, options = {}) {
   const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
   const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
-  const config = options.config || getAiConfig();
-  const effectiveProvider = resolveEffectiveTtsProviderId(voiceProfile, config);
-  const provider = getTtsProvider(effectiveProvider);
-  const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
+  const cacheMeta = lockedSession.cacheMeta;
   return createHash("sha1")
     .update(
       JSON.stringify({
-        v: 3,
+        v: 4,
         provider: cacheMeta.provider,
         model: cacheMeta.model,
         voice: cacheMeta.voice,
         instructions: cacheMeta.instructions,
-        voiceId: voiceProfile.id,
-        qwenVoice: voiceProfile.qwenVoice || "",
-        fixedQwenVoice: Boolean(voiceProfile.fixedQwenVoice),
-        edgeVoice: voiceProfile.edgeVoice || "",
-        customTtsVoice: voiceProfile.customTtsVoice || "",
-        speechRate: voiceProfile.speechRate,
+        fallbackProviders: lockedSession.fallbackSessions.map((session) => `${session.providerId}:${session.voice}`),
         sentencePauseMs,
         slidePauseMs,
         slides: slides.map((slide) => ({
@@ -338,22 +257,64 @@ async function mapWithConcurrency(items, concurrency, worker) {
 async function generateTtsAssets(slides, voiceProfile, onProgress, options = {}) {
   const totalSlides = slides.length;
   let completedSlides = 0;
+  // 声音锁定：一轮渲染开始时解析并冻结一次生效引擎、音色与兜底链，整轮共用同一个不可变会话常量
+  const lockedSession =
+    options.lockedSession ||
+    createLockedTtsSession({
+      voiceProfile,
+      settings: options.config || getAiConfig(),
+    });
+  const fallbackEvents = [];
 
   const assets = await mapWithConcurrency(slides, TTS_JOB_CONCURRENCY, async (slide, index) => {
+    const slideLabel = `第 ${index + 1}/${totalSlides} 页`;
+    const handleLog = (entry) => {
+      const text = `${slideLabel}：${entry.message}`;
+      console.warn(`[TTS] ${text}`);
+      onProgress?.({
+        totalSlides,
+        completedSlides,
+        progress: completedSlides / Math.max(totalSlides, 1),
+        message: text,
+        log: { ...entry, slideIndex: index + 1, message: text, at: new Date().toISOString() },
+      });
+    };
+    const handleFallback = (event) => {
+      const enriched = {
+        ...event,
+        slideIndex: index + 1,
+        message: `${slideLabel}：${event.message}`,
+      };
+      fallbackEvents.push(enriched);
+      onProgress?.({
+        totalSlides,
+        completedSlides,
+        progress: completedSlides / Math.max(totalSlides, 1),
+        message: enriched.message,
+        fallbackEvent: enriched,
+      });
+    };
+
     let asset;
     try {
-      asset = await ensureAudioAsset(slide, voiceProfile, options);
+      asset = await ensureAudioAsset(slide, lockedSession, {
+        ...options,
+        onLog: handleLog,
+        onFallback: handleFallback,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error || "未知错误");
-      throw new Error(`第 ${index + 1}/${totalSlides} 页语音生成失败：${message}`);
+      throw new Error(`${slideLabel}${message.startsWith("语音合成") ? " " : "语音生成失败："}${message}`);
     }
 
     completedSlides += 1;
+    const fallbackNote =
+      fallbackEvents.length > 0 ? `（含 ${fallbackEvents.length} 句自动兜底）` : "";
     onProgress?.({
       totalSlides,
       completedSlides,
       progress: completedSlides / Math.max(totalSlides, 1),
-      message: `正在逐句生成旁白音频（${completedSlides}/${totalSlides}）`,
+      message: `正在逐句生成旁白音频（${completedSlides}/${totalSlides}）${fallbackNote}`,
     });
     return asset;
   });
@@ -1243,6 +1204,8 @@ function trackTtsJob(jobId, runner) {
     completedSlides: 0,
     totalSlides: 0,
     message: "正在准备旁白音频任务...",
+    logs: [],
+    fallbackEvents: [],
     payload: null,
     error: "",
   };
@@ -1252,17 +1215,33 @@ function trackTtsJob(jobId, runner) {
     jobRecord.completedSlides = Number(progress?.completedSlides || 0);
     jobRecord.totalSlides = Number(progress?.totalSlides || jobRecord.totalSlides || 0);
     jobRecord.message = String(progress?.message || jobRecord.message || "正在生成旁白音频...");
+    if (progress?.log) {
+      jobRecord.logs.push(progress.log);
+      if (jobRecord.logs.length > 200) {
+        jobRecord.logs.shift();
+      }
+    }
+    if (progress?.fallbackEvent) {
+      jobRecord.fallbackEvents.push(progress.fallbackEvent);
+    }
     jobRecord.updatedAt = new Date().toISOString();
   })
     .then((payload) => {
       jobRecord.status = "ready";
       jobRecord.progress = 1;
-      jobRecord.payload = payload;
+      jobRecord.payload = {
+        ...payload,
+        logs: jobRecord.logs,
+        fallbackEvents: jobRecord.fallbackEvents,
+      };
       jobRecord.completedSlides = Number(payload?.assets?.length || jobRecord.completedSlides);
       jobRecord.totalSlides = Number(payload?.assets?.length || jobRecord.totalSlides);
-      jobRecord.message = "旁白音频已全部就绪。";
+      jobRecord.message =
+        jobRecord.fallbackEvents.length > 0
+          ? `旁白音频已全部就绪（其中 ${jobRecord.fallbackEvents.length} 句已自动兜底合成）。`
+          : "旁白音频已全部就绪。";
       jobRecord.updatedAt = new Date().toISOString();
-      return payload;
+      return jobRecord.payload;
     })
     .catch((error) => {
       jobRecord.status = "error";
@@ -1419,17 +1398,15 @@ const server = createServer(async (request, response) => {
         platform: process.platform,
         providers: {
           narration: hasNarrationProvider(config) ? "remote-llm" : "local-template",
-          tts: ttsAvail.available
-            ? ttsAvail.providerId
-            : process.platform === "darwin"
-              ? "local-say"
-              : "unavailable",
+          tts: ttsAvail.available ? ttsAvail.providerId : "unavailable",
         },
         configured: {
           deepseek: Boolean(config.deepseekApiKey),
           deepseekModel: config.deepseekModel,
           deepseekThinking: config.deepseekThinking,
           qwen: Boolean(config.dashscopeApiKey),
+          azure: isAzureTtsAvailable(config),
+          azureRegion: config.azureRegion || "",
           ttsProvider: config.ttsProvider,
           edgeTtsVoices: EDGE_TTS_VOICES.length,
           customTts: Boolean(config.customTtsBaseUrl),
@@ -1448,7 +1425,7 @@ const server = createServer(async (request, response) => {
       const body = await readJsonBody(request);
       const projectId = String(body.projectId || "").trim();
       const projectTitle = String(body.projectTitle || "未命名项目");
-      const voiceProfile = getVoiceProfile(body.voiceId);
+      const voiceProfile = DEFAULT_NARRATION_VOICE_PROFILE;
       const slides = Array.isArray(body.slides) ? body.slides : [];
       if (slides.length === 0) {
         sendJson(response, 400, { error: "没有收到需要润色的幻灯片。" });
@@ -1513,7 +1490,7 @@ const server = createServer(async (request, response) => {
 
       const body = await readJsonBody(request);
       const projectTitle = String(body.projectTitle || "未命名项目");
-      const voiceProfile = getVoiceProfile(body.voiceId);
+      const voiceProfile = DEFAULT_NARRATION_VOICE_PROFILE;
       const slides = Array.isArray(body.slides) ? body.slides : [];
       if (slides.length === 0) {
         sendJson(response, 400, { error: "没有收到需要整体审校的口播稿页面。" });
@@ -1551,19 +1528,21 @@ const server = createServer(async (request, response) => {
     if (request.method === "POST" && request.url === "/api/tts") {
       const config = getAiConfig();
       const body = await readJsonBody(request);
-      const voiceProfile = resolveTtsVoiceProfile(body.voiceId, {
+      const voiceProfile = resolveTtsVoiceProfile({
+        voiceId: body.voiceId,
         qwenFixedVoice: body.qwenFixedVoice,
         ttsProvider: body.ttsProvider,
         edgeVoice: body.edgeVoice,
+        azureVoice: body.azureVoice,
         customTtsVoice: body.customTtsVoice,
       });
       const ttsAvail = resolveTtsAvailability(voiceProfile, config);
-      if (!ttsAvail.available && !(ttsAvail.providerId === "qwen" && process.platform === "darwin")) {
+      if (!ttsAvail.available) {
         sendJson(response, 501, {
           error:
             ttsAvail.providerId === "custom"
-              ? "当前选择了自定义 TTS 引擎，但尚未配置接口地址（Base URL），请在「API 设置」中填写或切换回千问 / Edge 引擎。"
-              : `当前选择的语音引擎（${ttsAvail.providerLabel}）不可用，请在「API 设置」中完善配置或切换为 Edge（免费）引擎。`,
+              ? "当前选择了自定义 TTS 引擎，但尚未配置接口地址（Base URL），请在「API 设置」中填写或切换为 Edge / Azure 引擎。"
+              : `当前选择的语音引擎（${ttsAvail.providerLabel}）不可用，请在「API 设置」中完善配置或切换为 Edge 免费引擎。`,
         });
         return;
       }
@@ -1576,22 +1555,18 @@ const server = createServer(async (request, response) => {
 
       const sentencePauseMs = normalizePauseMs(body.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
       const slidePauseMs = normalizePauseMs(body.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
-      const provider = getTtsProvider(ttsAvail.providerId);
-      const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
+      // 声音锁定：本次请求（含单句试听与整套预生成）在开始时一次性解析并冻结生效引擎与音色
+      const lockedSession = createLockedTtsSession({ voiceProfile, settings: config });
       const voicePayload = {
-        id: voiceProfile.id,
-        provider: ttsAvail.providerId,
-        sayVoice: voiceProfile.sayVoice,
-        qwenVoice: voiceProfile.qwenVoice || config.qwenTtsVoice,
-        fixedQwenVoice: String(body.qwenFixedVoice || "").trim(),
-        edgeVoice: voiceProfile.edgeVoice || config.edgeTtsVoice,
-        customTtsVoice: voiceProfile.customTtsVoice || config.customTtsVoice,
-        effectiveVoice: cacheMeta.voice,
-        speechRate: voiceProfile.speechRate,
+        provider: lockedSession.providerId,
+        providerLabel: lockedSession.providerLabel,
+        edgeVoice: lockedSession.lockedVoiceProfile.edgeVoice,
+        customTtsVoice: lockedSession.lockedVoiceProfile.customTtsVoice,
+        effectiveVoice: lockedSession.voice,
         sentencePauseMs,
         slidePauseMs,
       };
-      const jobId = createTtsJobKey(voiceProfile, slides, { sentencePauseMs, slidePauseMs, config });
+      const jobId = createTtsJobKey(lockedSession, slides, { sentencePauseMs, slidePauseMs });
       const existingJob = ttsJobs.get(jobId);
       if (existingJob?.status === "ready" && existingJob.payload) {
         sendJson(response, 200, existingJob.payload);
@@ -1602,6 +1577,7 @@ const server = createServer(async (request, response) => {
         const assets = await generateTtsAssets(slides, voiceProfile, onProgress, {
           sentencePauseMs,
           slidePauseMs,
+          lockedSession,
         });
         return {
           assets,
@@ -1622,6 +1598,8 @@ const server = createServer(async (request, response) => {
         completedSlides: job.completedSlides,
         totalSlides: job.totalSlides || slides.length,
         message: job.message || "正在生成旁白音频...",
+        logs: job.logs,
+        fallbackEvents: job.fallbackEvents,
       });
       return;
     }
@@ -1641,7 +1619,11 @@ const server = createServer(async (request, response) => {
       }
 
       if (job.status === "error") {
-        sendJson(response, 500, { error: job.error || "旁白音频生成失败。" });
+        sendJson(response, 500, {
+          error: job.error || "旁白音频生成失败。",
+          logs: job.logs,
+          fallbackEvents: job.fallbackEvents,
+        });
         return;
       }
 
@@ -1658,6 +1640,8 @@ const server = createServer(async (request, response) => {
         completedSlides: job.completedSlides,
         totalSlides: job.totalSlides,
         message: job.message || "正在生成旁白音频...",
+        logs: job.logs,
+        fallbackEvents: job.fallbackEvents,
       });
       return;
     }
@@ -1803,20 +1787,23 @@ const server = createServer(async (request, response) => {
           return;
         }
 
-        const voiceProfile = resolveTtsVoiceProfile(storedProject.voiceId, {
+        const voiceProfile = resolveTtsVoiceProfile({
+          voiceId: storedProject.voiceId,
           qwenFixedVoice: storedProject.qwenFixedVoice,
           ttsProvider: storedProject.ttsProvider,
           edgeVoice: storedProject.edgeVoice,
+          azureVoice: storedProject.azureVoice,
           customTtsVoice: storedProject.customTtsVoice,
         });
         const config = getAiConfig();
         const ttsAvail = resolveTtsAvailability(voiceProfile, config);
-        if (!ttsAvail.available && !(ttsAvail.providerId === "qwen" && process.platform === "darwin")) {
+        if (!ttsAvail.available) {
           sendJson(response, 501, {
             error: `项目「${storedProject.title || projectId}」所选语音引擎（${ttsAvail.providerLabel}）不可用，请在 API 设置中完善配置或切换为 Edge 免费引擎。`,
           });
           return;
         }
+        const lockedSession = createLockedTtsSession({ voiceProfile, settings: config });
 
         const fileName = replaceFileExtension(
           String(payload.fileName || storedProject.title || projectId),
@@ -1844,7 +1831,7 @@ const server = createServer(async (request, response) => {
                   message: ttsProgress?.message || `正在生成旁白音频...`,
                 });
               },
-              { sentencePauseMs, slidePauseMs },
+              { sentencePauseMs, slidePauseMs, lockedSession },
             );
             const assetMap = new Map(speechAssets.map((asset) => [asset.slideId, asset]));
             const slidePayloads = storedSlides.map((slide, index) => {

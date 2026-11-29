@@ -137,6 +137,10 @@ export function buildCompletedProjectSummary(project, options = {}) {
   const exportedAt = options.exportedAt || safeProject.completedAt || "";
   const videoExport = options.videoExport || safeProject.videoExport || null;
 
+  const rawProvider = String(safeProject.ttsProvider || "").trim().toLowerCase();
+  const ttsProvider =
+    rawProvider === "edge" || rawProvider === "azure" || rawProvider === "custom" ? rawProvider : "";
+
   return {
     id: options.id || safeProject.libraryEntryId || safeProject.id || "",
     title: safeProject.title || "未命名项目",
@@ -144,8 +148,9 @@ export function buildCompletedProjectSummary(project, options = {}) {
     sourceFileName: safeProject.sourceFileName || "",
     slideCount: Array.isArray(safeProject.slides) ? safeProject.slides.length : 0,
     totalDurationSec: buildProjectTotalDuration(safeProject),
-    voiceId: safeProject.voiceId || "",
-    qwenFixedVoice: safeProject.qwenFixedVoice || "",
+    ttsProvider,
+    edgeVoice: String(safeProject.edgeVoice || "").trim(),
+    customTtsVoice: String(safeProject.customTtsVoice || "").trim(),
     savedAt,
     exportedAt,
     videoFileName: videoExport?.fileName || options.videoFileName || "",

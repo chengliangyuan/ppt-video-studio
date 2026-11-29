@@ -5,11 +5,7 @@ const DEFAULT_DEEPSEEK_THINKING = "disabled";
 const DEFAULT_DEEPSEEK_REASONING_EFFORT = "high";
 const DEFAULT_QWEN_TEXT_MODEL = "qwen-plus";
 const DEFAULT_QWEN_VL_MODEL = "qwen-vl-plus";
-const DEFAULT_QWEN_TTS_MODEL = "qwen3-tts-flash";
-const DEFAULT_QWEN_TTS_VOICE = "Elias";
-const DEFAULT_QWEN_TTS_INSTRUCTIONS =
-  "请用自然、稳重、有人情味的企业培训讲解口吻朗读，像经验丰富的现场培训讲师面对面说明，语速自然，停顿清晰，不要过度播音腔。";
-const DEFAULT_TTS_PROVIDER = "qwen";
+const DEFAULT_TTS_PROVIDER = "edge";
 const DEFAULT_EDGE_TTS_VOICE = "zh-CN-XiaoxiaoNeural";
 const DEFAULT_EDGE_TTS_RATE = "+0%";
 const DEFAULT_CUSTOM_TTS_MODEL = "kokoro";
@@ -21,7 +17,6 @@ const RATE_LIMIT_BASE_DELAY_MS = 2500;
 const RATE_LIMIT_MAX_DELAY_MS = 30000;
 const RATE_LIMIT_MAX_RETRIES = 5;
 const REMOTE_MODEL_REQUEST_TIMEOUT_MS = 300000;
-const QWEN_TTS_REQUEST_TIMEOUT_MS = 180000;
 
 export function parseEnvFile(content) {
   return String(content)
@@ -72,12 +67,16 @@ export function setRuntimeAiSettings(settings) {
   runtimeAiSettings = { ...settings };
 }
 
-function normalizeTtsProviderSetting(value) {
+function isValidAzureRegionValue(region) {
+  return /^[a-z0-9][a-z0-9-]{1,31}$/u.test(String(region || "").trim().toLowerCase());
+}
+
+function normalizeTtsProviderSetting(value, azureReady = false) {
   const normalized = String(value || "").trim().toLowerCase();
-  if (normalized === "edge" || normalized === "custom" || normalized === "qwen") {
-    return normalized;
+  if (normalized === "custom") {
+    return "custom";
   }
-  return DEFAULT_TTS_PROVIDER;
+  return azureReady ? "azure" : DEFAULT_TTS_PROVIDER;
 }
 
 function normalizeNarrationTemplateSetting(value) {
@@ -105,6 +104,9 @@ function normalizeVisionMinTextLengthSetting(value) {
 }
 
 export function getAiConfig(env = runtimeAiSettings) {
+  const azureKey = String(env.AZURE_SPEECH_KEY || "").trim();
+  const azureRegion = String(env.AZURE_SPEECH_REGION || "").trim().toLowerCase();
+  const azureReady = Boolean(azureKey && isValidAzureRegionValue(azureRegion));
   return {
     deepseekApiKey: env.DEEPSEEK_API_KEY || "",
     deepseekModel: env.DEEPSEEK_MODEL || DEFAULT_DEEPSEEK_MODEL,
@@ -115,10 +117,9 @@ export function getAiConfig(env = runtimeAiSettings) {
     dashscopeApiKey: env.DASHSCOPE_API_KEY || env.QWEN_API_KEY || "",
     qwenTextModel: env.QWEN_TEXT_MODEL || DEFAULT_QWEN_TEXT_MODEL,
     qwenVlModel: env.QWEN_VL_MODEL || DEFAULT_QWEN_VL_MODEL,
-    qwenTtsModel: env.QWEN_TTS_MODEL || DEFAULT_QWEN_TTS_MODEL,
-    qwenTtsVoice: env.QWEN_TTS_VOICE || DEFAULT_QWEN_TTS_VOICE,
-    qwenTtsInstructions: env.QWEN_TTS_INSTRUCTIONS || DEFAULT_QWEN_TTS_INSTRUCTIONS,
-    ttsProvider: normalizeTtsProviderSetting(env.TTS_PROVIDER),
+    azureKey,
+    azureRegion,
+    ttsProvider: normalizeTtsProviderSetting(env.TTS_PROVIDER, azureReady),
     edgeTtsVoice: env.EDGE_TTS_VOICE || DEFAULT_EDGE_TTS_VOICE,
     edgeTtsRate: env.EDGE_TTS_RATE || DEFAULT_EDGE_TTS_RATE,
     customTtsBaseUrl: env.CUSTOM_TTS_BASE_URL || "",
@@ -244,32 +245,6 @@ export function getNarrationProviderOrder(config = getAiConfig()) {
 
 export function hasNarrationProvider(config = getAiConfig()) {
   return getNarrationProviderOrder(config).length > 0;
-}
-
-export function hasQwenTts(config = getAiConfig()) {
-  return Boolean(config.dashscopeApiKey);
-}
-
-export function qwenTtsModelSupportsInstructions(model) {
-  return /instruct/i.test(String(model || ""));
-}
-
-export function buildQwenTtsInput(text, voiceProfile, config = getAiConfig()) {
-  const model = config.qwenTtsModel;
-  const input = {
-    text: normalizeNarration(text),
-    voice: voiceProfile?.qwenVoice || config.qwenTtsVoice,
-    language_type: "Chinese",
-  };
-
-  if (qwenTtsModelSupportsInstructions(model)) {
-    input.instructions = voiceProfile?.fixedQwenVoice
-      ? config.qwenTtsInstructions
-      : voiceProfile?.qwenInstructions || config.qwenTtsInstructions;
-    input.optimize_instructions = true;
-  }
-
-  return input;
 }
 
 function normalizeNarration(value) {
@@ -1322,72 +1297,4 @@ export async function reviewProjectNarrations({
     reviewedChunks: reviewChunks.length,
     duplicateOpeningGroups: repeatedOpeningGroups.length,
   };
-}
-
-export async function synthesizeSpeechWithQwen({ text, voiceProfile, config = getAiConfig() }) {
-  if (!config.dashscopeApiKey) {
-    throw new Error("没有配置可用的 Qwen TTS API Key。");
-  }
-
-  const input = buildQwenTtsInput(text, voiceProfile, config);
-
-  for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt += 1) {
-    let response;
-    try {
-      response = await fetch("https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.dashscopeApiKey}`,
-        },
-        signal: buildRequestSignal(QWEN_TTS_REQUEST_TIMEOUT_MS),
-        body: JSON.stringify({
-          model: config.qwenTtsModel,
-          input,
-        }),
-      });
-    } catch (error) {
-      const message = getErrorMessage(error);
-      if (!messageLooksRetryable(message) || attempt >= RATE_LIMIT_MAX_RETRIES) {
-        throw new Error(`Qwen TTS 请求临时超时或网络异常，自动重试后仍失败。${message}`);
-      }
-      await sleep(resolveRateLimitRetryDelayMs("", attempt));
-      continue;
-    }
-
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = payload?.message || payload?.code || `Qwen TTS 请求失败 (${response.status})`;
-      if (!responseLooksRetryable("qwen", response, payload) || attempt >= RATE_LIMIT_MAX_RETRIES) {
-        if (responseLooksRateLimited("qwen", response, payload)) {
-          throw new Error(`Qwen TTS 触发限流，自动重试后仍失败。${message}`);
-        }
-        if (responseStatusLooksTransient(response) || messageLooksTransient(message)) {
-          throw new Error(`Qwen TTS 请求临时超时或网络异常，自动重试后仍失败。${message}`);
-        }
-        throw new Error(message);
-      }
-
-      await sleep(resolveRateLimitRetryDelayMs(response.headers.get("retry-after"), attempt));
-      continue;
-    }
-
-    const audioOutput = payload?.output?.audio || {};
-    const audioUrl = audioOutput.url || "";
-    const audioData = audioOutput.data || "";
-    if (!audioUrl && !audioData) {
-      throw new Error(payload?.message || "Qwen TTS 没有返回可下载的音频地址。");
-    }
-
-    return {
-      provider: "qwen",
-      model: config.qwenTtsModel,
-      voice: voiceProfile?.qwenVoice || config.qwenTtsVoice,
-      instructions: input.instructions || "",
-      audioUrl,
-      audioData,
-    };
-  }
-
-  throw new Error("Qwen TTS 请求失败，达到最大重试次数。");
 }

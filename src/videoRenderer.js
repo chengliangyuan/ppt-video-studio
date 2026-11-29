@@ -293,8 +293,6 @@ async function requestSpeechAssets(project, onProgress) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      voiceId: project.voiceId,
-      qwenFixedVoice: project.qwenFixedVoice || "",
       ttsProvider: project.ttsProvider || "",
       edgeVoice: project.edgeVoice || "",
       customTtsVoice: project.customTtsVoice || "",

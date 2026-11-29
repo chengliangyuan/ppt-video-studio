@@ -1,14 +1,13 @@
 import {
   CAPTION_PRESETS,
+  DEFAULT_EDGE_TTS_VOICE,
   EDGE_TTS_VOICES,
   NARRATION_LENGTH_OPTIONS,
   NARRATION_REVIEW_STATUS,
   NARRATION_TEMPLATES,
-  QWEN_VOICE_OPTIONS,
   TRANSITION_OPTIONS,
   TTS_PROVIDER_OPTIONS,
   VIDEO_EXPORT_MODES,
-  VOICE_PRESETS,
   buildPendingVisualTrack,
   buildProjectFromDeck,
   buildVisualTrackFromManifest,
@@ -96,6 +95,9 @@ let pendingImportPptxFile = null;
 const uiMemory = {
   windowScrollY: 0,
   slideListScrollTop: 0,
+  slideListScrollLeft: 0,
+  mainPanelScrollTop: 0,
+  rightPanelScrollTop: 0,
 };
 
 const state = {
@@ -194,8 +196,11 @@ const state = {
     pptxName: "",
   },
   aiSettings: {
-    ttsProvider: "qwen",
-    edgeTtsVoice: "zh-CN-XiaoxiaoNeural",
+    ttsProvider: "edge",
+    edgeTtsVoice: DEFAULT_EDGE_TTS_VOICE,
+    azureRegion: "",
+    azureConfigured: false,
+    azureReady: false,
     customTtsBaseUrl: "",
     customTtsModel: "kokoro",
     customTtsVoice: "zf_xiaoxiao",
@@ -363,6 +368,15 @@ function captureUiMemory() {
   const slideList = APP.querySelector(".slide-list");
   if (slideList instanceof HTMLElement) {
     uiMemory.slideListScrollTop = slideList.scrollTop;
+    uiMemory.slideListScrollLeft = slideList.scrollLeft;
+  }
+  const mainPanel = APP.querySelector(".panel-main");
+  if (mainPanel instanceof HTMLElement) {
+    uiMemory.mainPanelScrollTop = mainPanel.scrollTop;
+  }
+  const rightPanelBody = APP.querySelector(".panel-right-body");
+  if (rightPanelBody instanceof HTMLElement) {
+    uiMemory.rightPanelScrollTop = rightPanelBody.scrollTop;
   }
 }
 
@@ -370,6 +384,15 @@ function restoreUiMemory() {
   const slideList = APP.querySelector(".slide-list");
   if (slideList instanceof HTMLElement) {
     slideList.scrollTop = uiMemory.slideListScrollTop;
+    slideList.scrollLeft = uiMemory.slideListScrollLeft;
+  }
+  const mainPanel = APP.querySelector(".panel-main");
+  if (mainPanel instanceof HTMLElement) {
+    mainPanel.scrollTop = uiMemory.mainPanelScrollTop;
+  }
+  const rightPanelBody = APP.querySelector(".panel-right-body");
+  if (rightPanelBody instanceof HTMLElement) {
+    rightPanelBody.scrollTop = uiMemory.rightPanelScrollTop;
   }
   window.scrollTo(0, uiMemory.windowScrollY);
 }
@@ -708,14 +731,6 @@ function clearPreviewAudioCache() {
   previewAudioCache.clear();
 }
 
-function getVoicePreset(voiceId) {
-  return VOICE_PRESETS.find((item) => item.id === voiceId) ?? VOICE_PRESETS[0];
-}
-
-function getQwenFixedVoiceLabel(qwenVoiceId) {
-  return QWEN_VOICE_OPTIONS.find((item) => item.id === qwenVoiceId)?.name || "跟随声音风格";
-}
-
 function getVideoExportModeLabel(exportModeId) {
   return VIDEO_EXPORT_MODES.find((item) => item.id === exportModeId)?.name || VIDEO_EXPORT_MODES[0].name;
 }
@@ -753,38 +768,57 @@ async function ensurePreviewAudioContext() {
   return previewAudioContext;
 }
 
+function isAzureTtsConfiguredInSettings() {
+  return Boolean(
+    state.aiSettings?.azureReady ||
+      (state.aiSettings?.azureConfigured && String(state.aiSettings?.azureRegion || "").trim()),
+  );
+}
+
+function getGlobalDefaultTtsProvider() {
+  const globalProvider = String(state.aiSettings?.ttsProvider || "").trim().toLowerCase();
+  if (globalProvider === "custom") {
+    return "custom";
+  }
+  return isAzureTtsConfiguredInSettings() ? "azure" : "edge";
+}
+
 function getEffectiveTtsProvider(project) {
   const override = String(project?.ttsProvider || "").trim().toLowerCase();
-  if (override === "qwen" || override === "edge" || override === "custom") {
+  if (override === "edge" || override === "custom") {
     return override;
   }
-  const globalProvider = String(state.aiSettings?.ttsProvider || "qwen").trim().toLowerCase();
-  return globalProvider === "edge" || globalProvider === "custom" ? globalProvider : "qwen";
+  if (override === "azure") {
+    return isAzureTtsConfiguredInSettings() ? "azure" : "edge";
+  }
+  if (override === "qwen") {
+    return isAzureTtsConfiguredInSettings() ? "azure" : "edge";
+  }
+  return getGlobalDefaultTtsProvider();
 }
 
 function getTtsProviderDisplayLabel(providerId) {
-  if (providerId === "edge") return "Edge 免费";
+  if (providerId === "azure") return "Azure Speech";
   if (providerId === "custom") return "自定义 TTS";
-  return "千问";
+  return "Edge 免费";
 }
 
 function getEdgeVoiceDisplayLabel(edgeVoiceId) {
-  const effective = String(edgeVoiceId || state.aiSettings?.edgeTtsVoice || "zh-CN-XiaoxiaoNeural").trim();
+  const effective = String(edgeVoiceId || state.aiSettings?.edgeTtsVoice || DEFAULT_EDGE_TTS_VOICE).trim();
   const matched = EDGE_TTS_VOICES.find((item) => item.id === effective);
   return matched ? matched.name : effective;
 }
 
 function getEffectiveVoiceSummary(project) {
   const providerId = getEffectiveTtsProvider(project);
-  if (providerId === "edge") {
-    return `Edge 免费 · ${getEdgeVoiceDisplayLabel(project?.edgeVoice)}`;
+  if (providerId === "azure") {
+    return `Azure Speech · ${getEdgeVoiceDisplayLabel(project?.edgeVoice)}`;
   }
   if (providerId === "custom") {
     const voice = String(project?.customTtsVoice || state.aiSettings?.customTtsVoice || "默认音色").trim();
     return `自定义 TTS · ${voice}`;
   }
-  const voice = getVoicePreset(project?.voiceId);
-  return `千问 · ${voice?.name ?? "未选择"} · ${getQwenFixedVoiceLabel(project?.qwenFixedVoice)}`;
+  return `Edge 免费 · ${getEdgeVoiceDisplayLabel(project?.edgeVoice)}`;
 }
 
 async function loadPublicAiSettings() {
@@ -807,11 +841,9 @@ async function loadPublicAiSettings() {
 function getSlideAudioSignature(project, slide) {
   const providerId = getEffectiveTtsProvider(project);
   const voiceKey =
-    providerId === "edge"
-      ? String(project?.edgeVoice || state.aiSettings?.edgeTtsVoice || "")
-      : providerId === "custom"
-        ? `${state.aiSettings?.customTtsBaseUrl || ""}:${state.aiSettings?.customTtsModel || ""}:${project?.customTtsVoice || state.aiSettings?.customTtsVoice || ""}`
-        : `${project?.voiceId || ""}:${project?.qwenFixedVoice || ""}`;
+    providerId === "custom"
+      ? `${state.aiSettings?.customTtsBaseUrl || ""}:${state.aiSettings?.customTtsModel || ""}:${project?.customTtsVoice || state.aiSettings?.customTtsVoice || ""}`
+      : `${providerId === "azure" ? state.aiSettings?.azureRegion || "" : "edge"}:${String(project?.edgeVoice || state.aiSettings?.edgeTtsVoice || DEFAULT_EDGE_TTS_VOICE)}`;
   return `${providerId}::${voiceKey}::${project?.sentencePauseMs ?? 250}::${project?.slidePauseMs ?? 450}::${slide?.id || ""}::${String(slide?.narration || "").trim()}`;
 }
 
@@ -2021,7 +2053,6 @@ async function requestNarrationRefinement(project, slides) {
     body: JSON.stringify({
       projectId: project.id,
       projectTitle: project.title,
-      voiceId: project.voiceId,
       templateId: project.narrationTemplate || "training",
       lengthMode: project.narrationLength || "standard",
       customPrompt: project.narrationCustomPrompt || "",
@@ -2059,7 +2090,6 @@ async function requestNarrationReview(project) {
     body: JSON.stringify({
       projectId: project.id,
       projectTitle: project.title,
-      voiceId: project.voiceId,
       templateId: project.narrationTemplate || "training",
       lengthMode: project.narrationLength || "standard",
       customPrompt: project.narrationCustomPrompt || "",
@@ -3124,8 +3154,8 @@ function renderCompletedLibrary(currentProject = getProject()) {
                         ${isCurrent ? `<span class="library-badge">当前</span>` : ""}
                       </div>
                       <p class="library-item-meta">${item.slideCount} 页 · ${formatDuration(item.totalDurationSec)} · ${escapeHtml(
-                        getVoicePreset(item.voiceId).name,
-                      )} · ${escapeHtml(getQwenFixedVoiceLabel(item.qwenFixedVoice))}</p>
+                        getEffectiveVoiceSummary(item),
+                      )}</p>
                       <p class="library-item-meta">最近保存 ${escapeHtml(savedAtLabel)}${
                         item.videoFileName ? ` · ${escapeHtml(item.videoFileName)}` : ""
                       }</p>
@@ -3209,6 +3239,96 @@ function renderImportSelectionCard(options = {}) {
   `;
 }
 
+function renderTopbar(project) {
+  const settingsDisabled = state.busy || state.renderJob.status === "running" ? "disabled" : "";
+
+  if (!project) {
+    return `
+      <header class="topbar topbar-empty">
+        <div class="topbar-brand">
+          <span class="topbar-app-name">PPT 转视频工作台</span>
+          <span class="topbar-sep" aria-hidden="true">/</span>
+          <span class="topbar-project-title is-placeholder">未打开项目</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="ghost-button topbar-btn" type="button" data-action="api-settings" ${settingsDisabled}>API 与字体设置</button>
+        </div>
+      </header>
+    `;
+  }
+
+  const metrics = getProjectMetrics(project);
+  const visualTrackLabel = getVisualTrackLabel(project);
+
+  return `
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="topbar-app-name">PPT 转视频工作台</span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <h1 class="topbar-project-title" title="${escapeHtml(project.displayTitle)}">${escapeHtml(project.displayTitle)}</h1>
+      </div>
+      <div class="topbar-metrics" aria-label="项目关键指标">
+        <span class="metric-chip" title="页数：${project.slides.length} 页">
+          <span class="metric-chip-label">页数</span>
+          <strong>${project.slides.length} 页</strong>
+        </span>
+        <span class="metric-chip" title="预计总时长：${formatDuration(metrics.totalDuration)}">
+          <span class="metric-chip-label">时长</span>
+          <strong>${formatDuration(metrics.totalDuration)}</strong>
+        </span>
+        <span class="metric-chip metric-chip-truncate" title="声音：${escapeHtml(metrics.voiceName)}">
+          <span class="metric-chip-label">声音</span>
+          <strong>${escapeHtml(metrics.voiceName)}</strong>
+        </span>
+        <span class="metric-chip metric-chip-truncate" title="画面提取：${escapeHtml(visualTrackLabel)}">
+          <span class="metric-chip-label">画面</span>
+          <strong>${escapeHtml(visualTrackLabel)}</strong>
+        </span>
+      </div>
+      <div class="topbar-actions">
+        <button class="ghost-button topbar-btn" type="button" data-action="api-settings" ${settingsDisabled}>API 与字体设置</button>
+        <button class="ghost-button topbar-btn" type="button" data-action="save-draft">保存草稿</button>
+        <button class="ghost-button topbar-btn" type="button" data-action="save-library-item">${
+          project.libraryEntryId ? "更新已完成" : "加入已完成"
+        }</button>
+        <button class="ghost-button topbar-btn" type="button" data-action="export-plan">导出方案</button>
+      </div>
+    </header>
+  `;
+}
+
+function getPrimaryActionState() {
+  const isRendering = state.renderJob.status === "running";
+  const isBusy = Boolean(state.busy);
+  const progressPct = Math.round((state.renderJob.progress || 0) * 100);
+  const generateLabel = isRendering
+    ? progressPct > 0
+      ? `渲染中 ${progressPct}%`
+      : "渲染中..."
+    : "生成视频";
+  const disabledAttr = isRendering || isBusy ? "disabled" : "";
+  return {
+    isRendering,
+    isBusy,
+    generateLabel,
+    generateDisabledAttr: disabledAttr,
+    saveDraftDisabledAttr: disabledAttr,
+  };
+}
+
+function renderMobileActionBar(project) {
+  if (!project) {
+    return "";
+  }
+  const { generateLabel, generateDisabledAttr, saveDraftDisabledAttr } = getPrimaryActionState();
+  return `
+    <div class="mobile-action-bar" role="region" aria-label="快捷操作栏">
+      <button class="ghost-button mobile-action-secondary" type="button" data-action="save-draft" ${saveDraftDisabledAttr}>保存草稿</button>
+      <button class="primary-button mobile-action-primary" type="button" data-action="generate-video" ${generateDisabledAttr}>${generateLabel}</button>
+    </div>
+  `;
+}
+
 function renderEmptyState() {
   const fontAssetSummary = state.renderEngine.fontAssets?.bundledAvailable
     ? `内置字体包已就绪，当前检测到 ${state.renderEngine.fontAssets.fontFiles} 个字体文件。`
@@ -3254,9 +3374,13 @@ function renderEmptyState() {
           </article>
         </div>
       </section>
-      ${renderRenderQueueCard()}
-      ${renderExportFilesCard()}
-      ${renderCompletedLibrary(null)}
+      <section class="output-section output-section-empty">
+        <div class="output-grid">
+          ${renderRenderQueueCard()}
+          ${renderExportFilesCard()}
+          ${renderCompletedLibrary(null)}
+        </div>
+      </section>
     </section>
   `;
 }
@@ -3268,12 +3392,12 @@ function renderApp() {
     return renderEmptyState();
   }
 
-  const metrics = getProjectMetrics(project);
   const selectedSlide = getSelectedSlide(project);
   const previewSlide = getPreviewSlide(project);
   const previewSnapshot = state.slideSnapshots[getPreviewIndex(project)] ?? null;
+  const primaryActions = getPrimaryActionState();
   const isPreviewing = state.preview.mode !== "idle";
-  const isRenderingVideo = state.renderJob.status === "running";
+  const isRenderingVideo = primaryActions.isRendering;
   const isRenderError = state.renderJob.status === "error";
   const snapshotCount = getSnapshotCount(project);
   const activePreviewDuration = isPreviewing ? getPreviewDurationSec(previewSlide) : previewSlide.durationSec;
@@ -3327,48 +3451,52 @@ function renderApp() {
   const slidesMarkup = project.slides
     .map((slide, index) => {
       const isSelected = index === state.selectedSlideIndex;
+      const snapshot = state.slideSnapshots[index] ?? null;
+      const slideNum = String(slide.index).padStart(2, "0");
+      const thumbMarkup = snapshot?.url
+        ? `<span class="slide-thumb"><img class="slide-thumb-img" src="${snapshot.url}" alt="${escapeHtml(slide.title)}" loading="lazy" /><span class="slide-index">${slideNum}</span></span>`
+        : `<span class="slide-thumb slide-thumb-placeholder"><span class="slide-index">${slideNum}</span><span class="slide-thumb-fallback">${escapeHtml(slide.title)}</span></span>`;
       return `
         <button class="slide-card ${isSelected ? "is-selected" : ""}" type="button" data-action="select-slide" data-index="${index}">
-          <span class="slide-index">0${slide.index}</span>
-          <span class="slide-title">${escapeHtml(slide.title)}</span>
-          <span class="slide-meta-row">
-            <span class="slide-meta">${slide.sceneLabel} · ${formatDuration(slide.durationSec)}</span>
-            <span class="slide-audit slide-audit-${getNarrationReviewTone(slide)}">${escapeHtml(getNarrationReviewLabel(slide))}</span>
+          ${thumbMarkup}
+          <span class="slide-card-body">
+            <span class="slide-title" title="${escapeHtml(slide.title)}">${escapeHtml(slide.title)}</span>
+            <span class="slide-meta-row">
+              <span class="slide-meta">${slide.sceneLabel} · ${formatDuration(slide.durationSec)}</span>
+              <span class="slide-audit slide-audit-${getNarrationReviewTone(slide)}">${escapeHtml(getNarrationReviewLabel(slide))}</span>
+            </span>
           </span>
         </button>
       `;
     })
     .join("");
 
-  const voiceOptions = VOICE_PRESETS.map(
-    (preset) => `
-      <option value="${preset.id}" ${project.voiceId === preset.id ? "selected" : ""}>
-        ${preset.name}
-      </option>
-    `,
-  ).join("");
-
-  const qwenVoiceOptions = QWEN_VOICE_OPTIONS.map(
-    (option) => `
-      <option value="${option.id}" ${String(project.qwenFixedVoice || "") === option.id ? "selected" : ""}>
-        ${option.name}
-      </option>
-    `,
-  ).join("");
-
   const effectiveTtsProvider = getEffectiveTtsProvider(project);
-  const globalTtsProviderLabel = getTtsProviderDisplayLabel(state.aiSettings?.ttsProvider || "qwen");
-  const ttsProviderOptions = TTS_PROVIDER_OPTIONS.map((option) => {
-    const label = option.id === "" ? `跟随全局设置（当前：${globalTtsProviderLabel}）` : option.name;
-    return `
-      <option value="${option.id}" ${String(project.ttsProvider || "") === option.id ? "selected" : ""}>
-        ${escapeHtml(label)}
-      </option>
-    `;
-  }).join("");
+  const azureAvailable = isAzureTtsConfiguredInSettings();
+  const customConfigured = Boolean(String(state.aiSettings?.customTtsBaseUrl || "").trim());
+  const globalTtsProviderLabel = getTtsProviderDisplayLabel(getGlobalDefaultTtsProvider());
+  const ttsProviderOptions = TTS_PROVIDER_OPTIONS.filter(
+    (option) => option.id !== "custom" || customConfigured || String(project.ttsProvider || "") === "custom",
+  )
+    .map((option) => {
+      const isAzureDisabled = option.id === "azure" && !azureAvailable;
+      const label =
+        option.id === ""
+          ? `跟随全局设置（当前：${globalTtsProviderLabel}）`
+          : isAzureDisabled
+            ? "Azure Speech（未填 Key 或区域，请在 API 设置中配置）"
+            : option.name;
+      const selected = String(project.ttsProvider || "") === option.id && !isAzureDisabled;
+      return `
+        <option value="${option.id}" ${selected ? "selected" : ""} ${isAzureDisabled ? "disabled" : ""}>
+          ${escapeHtml(label)}
+        </option>
+      `;
+    })
+    .join("");
 
   const edgeVoiceOptions = [
-    `<option value="" ${!project.edgeVoice ? "selected" : ""}>跟随全局 Edge 音色（${escapeHtml(getEdgeVoiceDisplayLabel(""))}）</option>`,
+    `<option value="" ${!project.edgeVoice ? "selected" : ""}>跟随全局音色（${escapeHtml(getEdgeVoiceDisplayLabel(""))}）</option>`,
     ...EDGE_TTS_VOICES.map(
       (voice) => `
         <option value="${voice.id}" ${String(project.edgeVoice || "") === voice.id ? "selected" : ""}>
@@ -3519,70 +3647,26 @@ function renderApp() {
     `;
 
   const dualTrackMarkup = renderTrackOverviewCard(project);
-  const contentTrackLeadMarkup = renderTrackOverviewCard(project, {
-    compact: true,
-    contentOnly: true,
-  });
 
   return `
-    <section class="topbar">
-      <div class="brand-block">
-        <p class="eyebrow">PPT To Video Studio</p>
-        <h1>${escapeHtml(project.displayTitle)}</h1>
-        <p class="hero-text">这一版直接使用 PPT 原页画面，不叠加数字人，重点验证导入、预览和导出链路。</p>
-      </div>
-      <div class="topbar-actions">
-        <button class="ghost-button" type="button" data-action="reset-studio">重置</button>
-        <button class="ghost-button" type="button" data-action="save-draft">保存草稿</button>
-        <button class="ghost-button" type="button" data-action="save-library-item">${
-          project.libraryEntryId ? "更新已完成" : "加入已完成"
-        }</button>
-        <button class="ghost-button" type="button" data-action="export-plan">导出方案</button>
-        <button class="primary-button" type="button" data-action="generate-video">${
-          isRenderingVideo ? "渲染中..." : "生成视频"
-        }</button>
-      </div>
-    </section>
-
-    <section class="metric-row">
-      <article class="metric-card">
-        <span>页数</span>
-        <strong>${project.slides.length}</strong>
-      </article>
-      <article class="metric-card">
-        <span>预计总时长</span>
-        <strong>${formatDuration(metrics.totalDuration)}</strong>
-      </article>
-      <article class="metric-card">
-        <span>内容提取</span>
-        <strong>${escapeHtml(getContentTrackLabel(project))}</strong>
-      </article>
-      <article class="metric-card">
-        <span>画面提取</span>
-        <strong>${escapeHtml(getVisualTrackLabel(project))}</strong>
-      </article>
-      <article class="metric-card">
-        <span>声音</span>
-        <strong>${escapeHtml(metrics.voiceName)}</strong>
-      </article>
-    </section>
-
     <section class="studio-layout">
       <aside class="panel panel-left">
-        <div class="panel-head">
-          <div>
-            <p class="section-label">内容轨道</p>
-            <strong>${escapeHtml(project.title)}</strong>
+        <div class="panel-head is-tight panel-left-head">
+          <div class="panel-head-title">
+            <p class="section-label">幻灯片 · ${project.slides.length} 页</p>
+            <strong title="${escapeHtml(project.title)}">${escapeHtml(project.title)}</strong>
           </div>
           <button class="mini-button" type="button" data-action="reset-studio">清空</button>
         </div>
-        ${contentTrackLeadMarkup}
         <div class="slide-list">${slidesMarkup}</div>
       </aside>
 
       <main class="panel panel-main">
-        <div class="panel-head">
-          <p class="section-label">画面预览</p>
+        <div class="panel-head is-tight panel-main-head">
+          <div class="panel-head-inline">
+            <p class="section-label">画面预览</p>
+            <span class="stage-slide-counter">第 ${previewSlide.index} / ${project.slides.length} 页</span>
+          </div>
           <div class="preview-actions">
             <button class="ghost-button" type="button" data-action="preview-slide">${
               state.preview.mode === "slide" ? "当前页播放中..." : "预览当前页"
@@ -3595,48 +3679,48 @@ function renderApp() {
         </div>
 
         <div class="stage-card stage-card-image">
-          ${
-            previewSnapshot
-              ? `<img class="stage-slide-image" src="${previewSnapshot.url}" alt="${escapeHtml(previewSlide.title)}" />`
-              : `
-                <div class="stage-placeholder">
-                  <p class="stage-eyebrow">${sourcePptxBytes ? "原页快照生成中" : "原页快照不可用"}</p>
-                  <h2>${escapeHtml(previewSlide.title)}</h2>
-                  <p>${
-                    sourcePptxBytes
-                      ? "这一页的原画面还在后台生成，先编辑讲稿即可；稍后会自动补齐。"
-                      : "当前草稿来自本地缓存，请重新导入源文件以恢复 PPT 原画面预览。"
-                  }</p>
-                </div>
-              `
-          }
-          <div class="caption-bar ${project.subtitleEnabled ? "is-on" : "is-off"}" data-live-caption>
+          <div class="stage-frame">
             ${
-              project.subtitleEnabled
-                ? escapeHtml(getCaptionTextAtTime(previewSlide.narration, previewSlide.durationSec, 0) || "字幕在此显示")
-                : "字幕已关闭"
+              previewSnapshot
+                ? `<img class="stage-slide-image" src="${previewSnapshot.url}" alt="${escapeHtml(previewSlide.title)}" />`
+                : `
+                  <div class="stage-placeholder">
+                    <p class="stage-eyebrow">${sourcePptxBytes ? "原页快照生成中" : "原页快照不可用"}</p>
+                    <h2>${escapeHtml(previewSlide.title)}</h2>
+                    <p>${
+                      sourcePptxBytes
+                        ? "这一页的原画面还在后台生成，先编辑讲稿即可；稍后会自动补齐。"
+                        : "当前草稿来自本地缓存，请重新导入源文件以恢复 PPT 原画面预览。"
+                    }</p>
+                  </div>
+                `
             }
+            <div class="caption-bar ${project.subtitleEnabled ? "is-on" : "is-off"}" data-live-caption>
+              ${
+                project.subtitleEnabled
+                  ? escapeHtml(getCaptionTextAtTime(previewSlide.narration, previewSlide.durationSec, 0) || "字幕在此显示")
+                  : "字幕已关闭"
+              }
+            </div>
           </div>
         </div>
 
-        <div class="playback-card">
-          <div class="playback-meta">
-            <div>
-              <p class="section-label">预览状态</p>
-              <strong>${previewStatusLabel}</strong>
-            </div>
-            <p>${escapeHtml(getEffectiveVoiceSummary(project))} · ${formatDuration(activePreviewDuration)}</p>
+        <div class="playback-card playback-card-compact">
+          <div class="playback-inline-status">
+            <span class="section-label">预览状态</span>
+            <strong>${previewStatusLabel}</strong>
           </div>
           <div class="playback-track">
             <div class="playback-fill" data-preview-progress></div>
           </div>
+          <p class="playback-inline-meta">${escapeHtml(getEffectiveVoiceSummary(project))} · ${formatDuration(activePreviewDuration)}</p>
         </div>
 
         <div class="script-card">
           <div class="panel-head is-tight">
-            <div>
+            <div class="panel-head-title">
               <p class="section-label">口播稿</p>
-              <strong>${escapeHtml(selectedSlide.title)}</strong>
+              <strong title="${escapeHtml(selectedSlide.title)}">${escapeHtml(selectedSlide.title)}</strong>
             </div>
             <div class="script-actions">
               <button class="mini-button" type="button" data-action="play-slide-audio">${
@@ -3653,192 +3737,200 @@ function renderApp() {
             <span>${selectedSlide.narrationLocked ? "已锁定，整套润色会跳过此页" : "未锁定，可被整套润色覆盖"}</span>
           </div>
           <textarea class="script-editor" data-field="narration">${escapeHtml(selectedSlide.narration)}</textarea>
-          <label class="field-switch field-switch-compact script-lock-switch">
-            <span>人工审核后锁定当前页口播稿</span>
-            <input type="checkbox" ${selectedSlide.narrationLocked ? "checked" : ""} data-slide-toggle="narrationLocked" />
-          </label>
-          <div class="script-footer">
-            <span>字数 ${countCharacters(selectedSlide.narration)}</span>
-            <span>建议时长 ${formatDuration(selectedSlide.durationSec)}</span>
-            <span>${project.subtitleEnabled ? "字幕已开启" : "字幕已关闭"}</span>
-            <span>${selectedSlide.narrationSavedAt ? `最近保存 ${new Date(selectedSlide.narrationSavedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
+          <div class="script-bottom-bar">
+            <label class="field-switch field-switch-compact script-lock-switch">
+              <span>人工审核后锁定当前页口播稿</span>
+              <input type="checkbox" ${selectedSlide.narrationLocked ? "checked" : ""} data-slide-toggle="narrationLocked" />
+            </label>
+            <div class="script-footer">
+              <span>字数 ${countCharacters(selectedSlide.narration)}</span>
+              <span>建议时长 ${formatDuration(selectedSlide.durationSec)}</span>
+              <span>${project.subtitleEnabled ? "字幕已开启" : "字幕已关闭"}</span>
+              <span>${selectedSlide.narrationSavedAt ? `最近保存 ${new Date(selectedSlide.narrationSavedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
+            </div>
           </div>
         </div>
       </main>
 
       <aside class="panel panel-right">
-        <div class="panel-head">
+        <div class="panel-head is-tight panel-right-head">
           <div>
             <p class="section-label">生成配置</p>
             <strong>声音 / 字幕 / 导出</strong>
           </div>
         </div>
 
-        ${dualTrackMarkup}
+        <div class="panel-right-body">
+          <div class="form-grid">
+            <label class="field">
+              <span>项目标题</span>
+              <input type="text" value="${escapeHtml(project.displayTitle)}" data-project-field="displayTitle" />
+            </label>
 
-        <div class="form-grid">
-          <label class="field">
-            <span>项目标题</span>
-            <input type="text" value="${escapeHtml(project.displayTitle)}" data-project-field="displayTitle" />
-          </label>
+            <label class="field">
+              <span>语音引擎（项目级覆盖）</span>
+              <select data-project-field="ttsProvider">${ttsProviderOptions}</select>
+              <small>当前生效：${escapeHtml(getTtsProviderDisplayLabel(effectiveTtsProvider))}</small>
+            </label>
 
-          <label class="field">
-            <span>语音引擎（项目级覆盖）</span>
-            <select data-project-field="ttsProvider">${ttsProviderOptions}</select>
-            <small>当前生效：${escapeHtml(getTtsProviderDisplayLabel(effectiveTtsProvider))}</small>
-          </label>
-
-          ${
-            effectiveTtsProvider === "qwen"
-              ? `
-                <label class="field">
-                  <span>声音风格</span>
-                  <select data-project-field="voiceId">${voiceOptions}</select>
-                </label>
-
-                <label class="field">
-                  <span>Qwen 固定声音</span>
-                  <select data-project-field="qwenFixedVoice">${qwenVoiceOptions}</select>
-                </label>
-              `
-              : effectiveTtsProvider === "edge"
+            ${
+              effectiveTtsProvider === "custom"
                 ? `
-                  <label class="field">
-                    <span>Edge 中文音色</span>
-                    <select data-project-field="edgeVoice">${edgeVoiceOptions}</select>
-                    <small>微软 Edge 免费神经语音，无需 API Key；异常时可随时切回千问。</small>
-                  </label>
-                `
-                : `
                   <label class="field">
                     <span>自定义引擎音色 ID</span>
                     <input type="text" value="${escapeHtml(project.customTtsVoice || "")}" placeholder="留空使用全局默认（${escapeHtml(state.aiSettings?.customTtsVoice || "zf_xiaoxiao")}）" data-project-field="customTtsVoice" />
                     <small>接口地址：${escapeHtml(state.aiSettings?.customTtsBaseUrl || "未配置，请先在 API 设置中填写")}</small>
                   </label>
                 `
-          }
-
-          <div class="bgm-config-box">
-            <div class="panel-head is-tight">
-              <span>AI 写稿模板与看图写稿</span>
-            </div>
-            <label class="field">
-              <span>写稿模板</span>
-              <select data-project-field="narrationTemplate">${narrationTemplateOptions}</select>
-              <small>${escapeHtml(activeNarrationTemplate.description)}</small>
-            </label>
-            <label class="field">
-              <span>目标长度档位</span>
-              <select data-project-field="narrationLength">${narrationLengthOptions}</select>
-            </label>
-            ${
-              (project.narrationTemplate || "training") === "custom"
-                ? `
+                : `
                   <label class="field">
-                    <span>自定义模板提示词</span>
-                    <textarea rows="3" placeholder="例如：面向新入职研发工程师，语气轻松但技术概念严谨..." data-project-field="narrationCustomPrompt">${escapeHtml(project.narrationCustomPrompt || "")}</textarea>
+                    <span>${effectiveTtsProvider === "azure" ? "Azure / Edge 中文神经音色" : "Edge 中文神经音色"}</span>
+                    <select data-project-field="edgeVoice">${edgeVoiceOptions}</select>
+                    <small>${
+                      effectiveTtsProvider === "azure"
+                        ? "使用 Azure Speech 微软官方接口；切回 Edge 免费时自动保留同名音色，异常时自动重试并兜底。"
+                        : "使用微软 Edge 免费神经语音，无需 API Key；在 API 设置填入 Azure Key 后自动升级官方接口并保留同名音色。"
+                    }</small>
                   </label>
                 `
-                : ""
             }
-            <label class="field field-switch field-switch-compact">
-              <span>图文页用视觉模型写稿（qwen-vl）</span>
-              <input type="checkbox" ${project.visionScriptEnabled ? "checked" : ""} data-project-toggle="visionScriptEnabled" />
-            </label>
-            ${
-              project.visionScriptEnabled
-                ? `
-                  <label class="field">
-                    <span>正文少于多少字触发看图写稿</span>
-                    <input type="number" min="0" max="500" step="5" value="${Number(project.visionMinTextLength ?? 30)}" data-project-number="visionMinTextLength" />
-                    <small>复用阿里云百炼 API Key（模型：${escapeHtml(state.aiSettings?.qwenVlModel || "qwen-vl-plus")}），仅在存在服务端页图时生效。</small>
-                  </label>
-                `
-                : `<small>开启后，对正文极少（默认 &lt; 30 字）且有页图的图表/架构页自动发给千问视觉模型生成口播稿。</small>`
-            }
-          </div>
 
-          <label class="field">
-            <span>字幕样式</span>
-            <select data-project-field="captionStyleId">${captionOptions}</select>
-          </label>
-
-          <label class="field">
-            <span>导出速度</span>
-            <select data-project-field="videoExportMode">${exportModeOptions}</select>
-            <small>${escapeHtml(activeExportMode.description)}</small>
-          </label>
-
-          <label class="field">
-            <span>页间转场</span>
-            <select data-project-field="transition">${transitionOptions}</select>
-            <small>${escapeHtml(activeTransition.description)}</small>
-          </label>
-
-          <div class="field-pair">
-            <label class="field">
-              <span>句间停顿 (ms)</span>
-              <input type="number" min="0" max="3000" step="50" value="${Number(project.sentencePauseMs ?? 250)}" data-project-number="sentencePauseMs" />
-            </label>
-            <label class="field">
-              <span>页间停顿 (ms)</span>
-              <input type="number" min="0" max="5000" step="50" value="${Number(project.slidePauseMs ?? 450)}" data-project-number="slidePauseMs" />
-            </label>
-          </div>
-
-          <div class="bgm-config-box">
-            <div class="panel-head is-tight">
-              <span>背景音乐（BGM）</span>
-              <div class="bgm-actions">
-                <button class="mini-button" type="button" data-action="open-bgm-upload">${
-                  project.bgmFileName ? "更换 BGM" : "上传 BGM"
-                }</button>
-                ${
-                  project.bgmFileName
-                    ? `<button class="mini-button" type="button" data-action="remove-bgm">移除</button>`
-                    : ""
-                }
+            <div class="bgm-config-box">
+              <div class="panel-head is-tight">
+                <span>AI 写稿模板与看图写稿</span>
               </div>
+              <label class="field">
+                <span>写稿模板</span>
+                <select data-project-field="narrationTemplate">${narrationTemplateOptions}</select>
+                <small>${escapeHtml(activeNarrationTemplate.description)}</small>
+              </label>
+              <label class="field">
+                <span>目标长度档位</span>
+                <select data-project-field="narrationLength">${narrationLengthOptions}</select>
+              </label>
+              ${
+                (project.narrationTemplate || "training") === "custom"
+                  ? `
+                    <label class="field">
+                      <span>自定义模板提示词</span>
+                      <textarea rows="3" placeholder="例如：面向新入职研发工程师，语气轻松但技术概念严谨..." data-project-field="narrationCustomPrompt">${escapeHtml(project.narrationCustomPrompt || "")}</textarea>
+                    </label>
+                  `
+                  : ""
+              }
+              <label class="field field-switch field-switch-compact">
+                <span>图文页用视觉模型写稿（qwen-vl）</span>
+                <input type="checkbox" ${project.visionScriptEnabled ? "checked" : ""} data-project-toggle="visionScriptEnabled" />
+              </label>
+              ${
+                project.visionScriptEnabled
+                  ? `
+                    <label class="field">
+                      <span>正文少于多少字触发看图写稿</span>
+                      <input type="number" min="0" max="500" step="5" value="${Number(project.visionMinTextLength ?? 30)}" data-project-number="visionMinTextLength" />
+                      <small>复用阿里云百炼 API Key（模型：${escapeHtml(state.aiSettings?.qwenVlModel || "qwen-vl-plus")}），仅在存在服务端页图时生效。</small>
+                    </label>
+                  `
+                  : `<small>开启后，对正文极少（默认 &lt; 30 字）且有页图的图表/架构页自动发给千问视觉模型生成口播稿。</small>`
+              }
             </div>
-            <small>${
-              project.bgmFileName
-                ? `当前音轨：${escapeHtml(project.bgmFileName)}`
-                : "可选上传一首 .mp3 / .wav / .m4a 音乐，合成时自动循环垫底。"
-            }</small>
-            <label class="field field-switch field-switch-compact">
-              <span>启用背景音乐</span>
-              <input type="checkbox" ${project.bgmEnabled ? "checked" : ""} ${project.bgmFileName ? "" : "disabled"} data-project-toggle="bgmEnabled" />
-            </label>
+
             <label class="field">
-              <span>BGM 音量（${bgmVolumePercent}%）</span>
-              <input type="range" min="0" max="1" step="0.02" value="${Number(project.bgmVolume ?? 0.12)}" data-project-number="bgmVolume" />
+              <span>字幕样式</span>
+              <select data-project-field="captionStyleId">${captionOptions}</select>
+            </label>
+
+            <label class="field">
+              <span>导出速度</span>
+              <select data-project-field="videoExportMode">${exportModeOptions}</select>
+              <small>${escapeHtml(activeExportMode.description)}</small>
+            </label>
+
+            <label class="field">
+              <span>页间转场</span>
+              <select data-project-field="transition">${transitionOptions}</select>
+              <small>${escapeHtml(activeTransition.description)}</small>
+            </label>
+
+            <div class="field-pair">
+              <label class="field">
+                <span>句间停顿 (ms)</span>
+                <input type="number" min="0" max="3000" step="50" value="${Number(project.sentencePauseMs ?? 250)}" data-project-number="sentencePauseMs" />
+              </label>
+              <label class="field">
+                <span>页间停顿 (ms)</span>
+                <input type="number" min="0" max="5000" step="50" value="${Number(project.slidePauseMs ?? 450)}" data-project-number="slidePauseMs" />
+              </label>
+            </div>
+
+            <div class="bgm-config-box">
+              <div class="panel-head is-tight">
+                <span>背景音乐（BGM）</span>
+                <div class="bgm-actions">
+                  <button class="mini-button" type="button" data-action="open-bgm-upload">${
+                    project.bgmFileName ? "更换 BGM" : "上传 BGM"
+                  }</button>
+                  ${
+                    project.bgmFileName
+                      ? `<button class="mini-button" type="button" data-action="remove-bgm">移除</button>`
+                      : ""
+                  }
+                </div>
+              </div>
+              <small>${
+                project.bgmFileName
+                  ? `当前音轨：${escapeHtml(project.bgmFileName)}`
+                  : "可选上传一首 .mp3 / .wav / .m4a 音乐，合成时自动循环垫底。"
+              }</small>
+              <label class="field field-switch field-switch-compact">
+                <span>启用背景音乐</span>
+                <input type="checkbox" ${project.bgmEnabled ? "checked" : ""} ${project.bgmFileName ? "" : "disabled"} data-project-toggle="bgmEnabled" />
+              </label>
+              <label class="field">
+                <span>BGM 音量（${bgmVolumePercent}%）</span>
+                <input type="range" min="0" max="1" step="0.02" value="${Number(project.bgmVolume ?? 0.12)}" data-project-number="bgmVolume" />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>镜头提示</span>
+              <input type="text" value="${escapeHtml(selectedSlide.visualHint)}" data-slide-field="visualHint" />
+            </label>
+
+            <label class="field field-switch">
+              <span>字幕标记</span>
+              <input type="checkbox" ${project.subtitleEnabled ? "checked" : ""} data-project-toggle="subtitleEnabled" />
+            </label>
+
+            <label class="field field-switch">
+              <span>允许后续 AI 润色</span>
+              <input type="checkbox" ${project.autoNarration ? "checked" : ""} data-project-toggle="autoNarration" />
             </label>
           </div>
-
-          <label class="field">
-            <span>镜头提示</span>
-            <input type="text" value="${escapeHtml(selectedSlide.visualHint)}" data-slide-field="visualHint" />
-          </label>
-
-          <label class="field field-switch">
-            <span>字幕标记</span>
-            <input type="checkbox" ${project.subtitleEnabled ? "checked" : ""} data-project-toggle="subtitleEnabled" />
-          </label>
-
-          <label class="field field-switch">
-            <span>允许后续 AI 润色</span>
-            <input type="checkbox" ${project.autoNarration ? "checked" : ""} data-project-toggle="autoNarration" />
-          </label>
         </div>
 
-        ${renderProgressMarkup}
+        <div class="panel-right-footer">
+          <button class="primary-button generate-video-cta" type="button" data-action="generate-video" ${primaryActions.generateDisabledAttr}>${primaryActions.generateLabel}</button>
+          ${renderProgressMarkup}
+        </div>
+      </aside>
+    </section>
+
+    <section class="output-section">
+      <div class="output-section-head">
+        <div>
+          <p class="section-label">产出与项目库</p>
+          <h2>渲染队列 · 成品下载 · 已完成库与链路状态</h2>
+        </div>
+      </div>
+      <div class="output-grid">
         ${renderRenderQueueCard()}
-        ${snapshotStatusMarkup}
         ${videoExportMarkup}
         ${renderExportFilesCard()}
-        ${exportMarkup}
         ${renderCompletedLibrary(project)}
-
+        ${snapshotStatusMarkup}
+        ${dualTrackMarkup}
+        ${exportMarkup}
         <div class="checklist-card">
           <p class="section-label">链路状态</p>
           <ul>
@@ -3854,17 +3946,18 @@ function renderApp() {
             }</li>
           </ul>
         </div>
-      </aside>
+      </div>
     </section>
   `;
 }
 
 function render() {
   captureUiMemory();
+  const project = getProject();
   const legacyCount = state.legacyImport.dismissed ? 0 : state.legacyImport.items.length;
   APP.innerHTML = `
     <div class="app-shell">
-      <div class="app-settings-bar"><button class="mini-button" type="button" data-action="api-settings" ${state.busy || state.renderJob.status === "running" ? "disabled" : ""}>API 与字体设置</button></div>
+      ${renderTopbar(project)}
       <input id="ppt-file-input" class="sr-only" type="file" accept=".pptx" />
       <input id="bgm-file-input" class="sr-only" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" />
       ${
@@ -3884,7 +3977,7 @@ function render() {
       ${
         state.error
           ? `<div class="banner banner-error"><span>${escapeHtml(state.error)}</span>${
-              state.renderJob.status === "error" && getProject()
+              state.renderJob.status === "error" && project
                 ? `<button class="mini-button mini-button-accent" type="button" data-action="generate-video">重试生成视频</button>`
                 : ""
             }</div>`
@@ -3892,6 +3985,7 @@ function render() {
       }
       ${state.busy ? `<div class="banner banner-info">${escapeHtml(state.busyMessage || "正在导入源文件并生成视频草稿，请稍候...")}</div>` : ""}
       ${renderApp()}
+      ${renderMobileActionBar(project)}
       ${
         state.renderJob.status === "running"
           ? `
@@ -3913,7 +4007,7 @@ function render() {
       }
     </div>
   `;
-  updateProgressUi(getProject());
+  updateProgressUi(project);
   restoreUiMemory();
 }
 
@@ -4147,9 +4241,7 @@ APP.addEventListener("change", (event) => {
     const projectField = target.getAttribute("data-project-field");
     if (projectField) {
       if (
-        (projectField === "voiceId" ||
-          projectField === "qwenFixedVoice" ||
-          projectField === "ttsProvider" ||
+        (projectField === "ttsProvider" ||
           projectField === "edgeVoice" ||
           projectField === "customTtsVoice") &&
         state.preview.mode !== "idle"

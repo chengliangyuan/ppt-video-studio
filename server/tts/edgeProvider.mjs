@@ -474,7 +474,7 @@ export async function normalizeEdgeWsMessage(rawData, isBinary) {
 
 export function formatEdgeTtsError(detail) {
   const reason = String(detail || "网络连接失败").trim();
-  return `Edge 免费语音合成失败（${reason}）。请检查服务器外网连通性，或在「API 设置」/ 右侧栏切换回千问语音引擎。`;
+  return `语音合成（Edge TTS）失败（${reason}）。请检查服务器外网连通性，或在「API 设置」中配置 Azure Speech / 自定义语音引擎。`;
 }
 
 export function synthesizeEdgeAudioBuffer({

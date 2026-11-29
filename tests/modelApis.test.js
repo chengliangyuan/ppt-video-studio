@@ -6,7 +6,6 @@ import {
   buildDeepSeekRequestOptions,
   buildNarrationReviewChunks,
   buildNarrationReviewPrompt,
-  buildQwenTtsInput,
   buildNarrationRefinePrompt,
   collectRepeatedNarrationOpenings,
   getAiConfig,
@@ -14,7 +13,6 @@ import {
   messageLooksRetryable,
   parseEnvFile,
   parseJsonObjectFromModelOutput,
-  qwenTtsModelSupportsInstructions,
   refineSlideNarration,
   refineSlidesWithConcurrency,
   requestVisionNarrationFromQwen,
@@ -74,11 +72,31 @@ test("buildNarrationRefinePrompt includes project and slide context", () => {
   assert.equal(prompt.userPrompt.split("学习资料规范").length - 1, 1);
 });
 
-test("getAiConfig defaults DeepSeek to deepseek-chat and Qwen TTS to the steadier flash model", () => {
+test("getAiConfig defaults DeepSeek to deepseek-chat, TTS provider to edge, and auto-switches to azure when key+region configured", () => {
   const config = getAiConfig({});
   assert.equal(config.deepseekModel, "deepseek-chat");
   assert.equal(config.deepseekThinking, "disabled");
-  assert.equal(config.qwenTtsModel, "qwen3-tts-flash");
+  assert.equal(config.ttsProvider, "edge");
+  assert.equal(config.edgeTtsVoice, "zh-CN-XiaoxiaoNeural");
+  assert.equal(config.qwenVlModel, "qwen-vl-plus");
+  assert.equal("qwenTtsModel" in config, false);
+  assert.equal("qwenTtsVoice" in config, false);
+  assert.equal("qwenTtsInstructions" in config, false);
+
+  // Legacy TTS_PROVIDER=qwen normalizes to edge without Azure key, or azure when Azure key+region configured
+  assert.equal(getAiConfig({ TTS_PROVIDER: "qwen" }).ttsProvider, "edge");
+  assert.equal(
+    getAiConfig({ TTS_PROVIDER: "qwen", AZURE_SPEECH_KEY: "az-key", AZURE_SPEECH_REGION: "eastasia" }).ttsProvider,
+    "azure",
+  );
+  // Missing either Azure key or region falls back to edge
+  assert.equal(getAiConfig({ AZURE_SPEECH_KEY: "az-key", AZURE_SPEECH_REGION: "" }).ttsProvider, "edge");
+  assert.equal(getAiConfig({ AZURE_SPEECH_KEY: "", AZURE_SPEECH_REGION: "eastasia" }).ttsProvider, "edge");
+  // Both Azure key and region present switches default to azure
+  assert.equal(
+    getAiConfig({ AZURE_SPEECH_KEY: "az-key", AZURE_SPEECH_REGION: "eastasia" }).ttsProvider,
+    "azure",
+  );
 });
 
 test("buildDeepSeekRequestOptions configures V4 thinking mode explicitly", () => {
@@ -112,50 +130,6 @@ test("messageLooksRetryable treats provider stream timeouts as retryable", () =>
   assert.equal(messageLooksRetryable("Response stream timeout (timeout_seconds=298, elapsed_ms=298010)"), true);
   assert.equal(messageLooksRetryable("Requests rate limit exceeded, please try again later."), true);
   assert.equal(messageLooksRetryable("Invalid API key."), false);
-});
-
-test("Qwen TTS instructions are only attached for instruct models", () => {
-  assert.equal(qwenTtsModelSupportsInstructions("qwen3-tts-instruct-flash"), true);
-  assert.equal(qwenTtsModelSupportsInstructions("qwen3-tts-flash"), false);
-
-  const voiceProfile = {
-    qwenVoice: "Elias",
-    qwenInstructions: "请用自然、稳重的企业培训口吻朗读。",
-  };
-
-  const flashInput = buildQwenTtsInput("大家好，欢迎参加培训。", voiceProfile, {
-    qwenTtsModel: "qwen3-tts-flash",
-    qwenTtsVoice: "Elias",
-    qwenTtsInstructions: "默认指令",
-  });
-  assert.equal(flashInput.voice, "Elias");
-  assert.equal("instructions" in flashInput, false);
-  assert.equal("optimize_instructions" in flashInput, false);
-
-  const instructInput = buildQwenTtsInput("大家好，欢迎参加培训。", voiceProfile, {
-    qwenTtsModel: "qwen3-tts-instruct-flash",
-    qwenTtsVoice: "Elias",
-    qwenTtsInstructions: "默认指令",
-  });
-  assert.equal(instructInput.instructions, "请用自然、稳重的企业培训口吻朗读。");
-  assert.equal(instructInput.optimize_instructions, true);
-
-  const lockedInput = buildQwenTtsInput(
-    "大家好，欢迎参加培训。",
-    {
-      ...voiceProfile,
-      fixedQwenVoice: true,
-      qwenVoice: "Neil",
-      qwenInstructions: "另一套风格指令",
-    },
-    {
-      qwenTtsModel: "qwen3-tts-instruct-flash",
-      qwenTtsVoice: "Elias",
-      qwenTtsInstructions: "默认指令",
-    },
-  );
-  assert.equal(lockedInput.voice, "Neil");
-  assert.equal(lockedInput.instructions, "默认指令");
 });
 
 test("collectRepeatedNarrationOpenings groups repeated opening sentences", () => {

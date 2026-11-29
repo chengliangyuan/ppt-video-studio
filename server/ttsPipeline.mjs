@@ -11,6 +11,11 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_SENTENCE_PAUSE_MS = 250;
 export const DEFAULT_SLIDE_PAUSE_MS = 450;
+export const DEFAULT_TTS_RETRY_DELAYS_MS = Object.freeze([1000, 3000, 8000]);
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function resolveTtsCacheDir(env = process.env) {
   const override = String(env?.PPT_VIDEO_STUDIO_TTS_CACHE_DIR || "").trim();
@@ -339,6 +344,226 @@ async function touchFileForLru(targetPath) {
   await fs.utimes(targetPath, now, now).catch(() => undefined);
 }
 
+function getProviderChineseTitle(providerId, providerLabel = "") {
+  const normalized = String(providerId || "").trim().toLowerCase();
+  if (normalized === "edge") return "Edge TTS";
+  if (normalized === "azure") return "Azure Speech";
+  if (normalized === "custom") return "自定义 TTS";
+  return providerLabel || "TTS";
+}
+
+function sanitizeFailureReasonForUser(error) {
+  const raw = error instanceof Error ? error.message : String(error || "");
+  const firstLine = raw.split(/\r?\n/u)[0].trim();
+  if (!firstLine) {
+    return "网络连接异常或服务暂时不可用";
+  }
+  // 去掉任何潜在的栈信息前缀，仅保留友好摘要
+  const stripped = firstLine.replace(/^\s*(?:Error|TypeError|RangeError):\s*/iu, "").trim();
+  if (/^[\x20-\x7E]+$/u.test(stripped)) {
+    return "网络连接异常或上游服务无响应";
+  }
+  return stripped.slice(0, 200);
+}
+
+export function formatSentenceTtsFailureMessage({
+  providerId = "edge",
+  providerLabel = "",
+  sentenceNumber = 1,
+  retriesAttempted = 3,
+  lastError = null,
+} = {}) {
+  const engineName = getProviderChineseTitle(providerId, providerLabel);
+  const reason = sanitizeFailureReasonForUser(lastError);
+  return `语音合成（${engineName}）失败：第 ${sentenceNumber} 句在重试 ${retriesAttempted} 次后仍未成功（${reason}）。`;
+}
+
+/**
+ * 逐句带指数退避重试与引擎兜底链的合成执行器。
+ * - 默认重试 3 次，退避间隔 [1000, 3000, 8000] ms（共最多 4 次尝试）。
+ * - 若主引擎耗尽重试仍失败，依次尝试 fallbackSessions 中的兜底引擎，并在日志/回调中注明。
+ * - 若所有可用引擎均失败，抛出中文友好错误（含引擎名称与失败句子序号，不含英文堆栈）。
+ */
+export async function synthesizeSentenceWithResilience({
+  sentence,
+  sentenceNumber = 1,
+  primarySession,
+  fallbackSessions = [],
+  createTempPath,
+  ffmpegBin = "",
+  retryDelaysMs = DEFAULT_TTS_RETRY_DELAYS_MS,
+  sleepImpl = defaultSleep,
+  onLog = null,
+  onFallback = null,
+}) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_TTS_RETRY_DELAYS_MS;
+  const maxRetries = delays.length;
+
+  const runSessionWithRetries = async (session, isFallbackAttempt) => {
+    const provider = session.provider;
+    const providerLabel = session.providerLabel || provider?.label || getProviderChineseTitle(session.providerId);
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const ext = session.cacheMeta?.extension || provider?.defaultExtension || ".mp3";
+      const tempPath = createTempPath(session.providerId, ext);
+      try {
+        const synthResult = await provider.synthesizeSentence({
+          sentence,
+          voiceProfile: session.lockedVoiceProfile,
+          settings: session.settingsSnapshot,
+          targetPath: tempPath,
+          ffmpegBin,
+        });
+        return {
+          synthResult,
+          producedPath: synthResult?.audioPath || tempPath,
+          tempPath,
+          session,
+          attemptsUsed: attempt + 1,
+          retriesUsed: attempt,
+        };
+      } catch (error) {
+        lastError = error;
+        await fs.unlink(tempPath).catch(() => undefined);
+
+        if (attempt < maxRetries) {
+          const delayMs = Math.max(0, Number(delays[attempt]) || 0);
+          const delaySec = Number((delayMs / 1000).toFixed(delayMs % 1000 === 0 ? 0 : 1));
+          const reason = sanitizeFailureReasonForUser(error);
+          const logMsg = `第 ${sentenceNumber} 句${isFallbackAttempt ? "兜底引擎 " : ""}${providerLabel} 合成失败（${reason}），${delaySec}s 后进行第 ${attempt + 1}/${maxRetries} 次重试`;
+          onLog?.({
+            level: "warn",
+            type: "retry",
+            providerId: session.providerId,
+            providerLabel,
+            sentenceNumber,
+            retryAttempt: attempt + 1,
+            maxRetries,
+            delayMs,
+            message: logMsg,
+          });
+          if (delayMs > 0) {
+            await sleepImpl(delayMs);
+          }
+        }
+      }
+    }
+
+    throw lastError || new Error("语音合成失败");
+  };
+
+  let primaryError = null;
+  try {
+    const primaryOutcome = await runSessionWithRetries(primarySession, false);
+    return {
+      ...primaryOutcome,
+      fallbackUsed: false,
+      fallbackFrom: "",
+    };
+  } catch (error) {
+    primaryError = error;
+  }
+
+  const primaryLabel =
+    primarySession.providerLabel || primarySession.provider?.label || getProviderChineseTitle(primarySession.providerId);
+  const fallbacks = Array.isArray(fallbackSessions) ? fallbackSessions : [];
+  let lastError = primaryError;
+
+  for (const fallbackSession of fallbacks) {
+    const fallbackLabel =
+      fallbackSession.providerLabel ||
+      fallbackSession.provider?.label ||
+      getProviderChineseTitle(fallbackSession.providerId);
+    const fallbackMsg = `第 ${sentenceNumber} 句 ${primaryLabel} 重试 ${maxRetries} 次后仍失败，自动兜底切换至 ${fallbackLabel} 补合成`;
+    onLog?.({
+      level: "warn",
+      type: "fallback",
+      fromProviderId: primarySession.providerId,
+      fromProviderLabel: primaryLabel,
+      toProviderId: fallbackSession.providerId,
+      toProviderLabel: fallbackLabel,
+      sentenceNumber,
+      message: fallbackMsg,
+    });
+
+    try {
+      const fallbackOutcome = await runSessionWithRetries(fallbackSession, true);
+      onFallback?.({
+        sentenceNumber,
+        fromProviderId: primarySession.providerId,
+        fromProviderLabel: primaryLabel,
+        toProviderId: fallbackSession.providerId,
+        toProviderLabel: fallbackLabel,
+        voice: fallbackSession.voice,
+        message: fallbackMsg,
+      });
+      return {
+        ...fallbackOutcome,
+        fallbackUsed: true,
+        fallbackFrom: primarySession.providerId,
+      };
+    } catch (fallbackErr) {
+      lastError = fallbackErr;
+      const failFallbackMsg = `第 ${sentenceNumber} 句兜底引擎 ${fallbackLabel} 重试 ${maxRetries} 次后仍失败（${sanitizeFailureReasonForUser(fallbackErr)}）`;
+      onLog?.({
+        level: "error",
+        type: "fallback-failed",
+        providerId: fallbackSession.providerId,
+        providerLabel: fallbackLabel,
+        sentenceNumber,
+        message: failFallbackMsg,
+      });
+    }
+  }
+
+  const finalMessage = formatSentenceTtsFailureMessage({
+    providerId: primarySession.providerId,
+    providerLabel: primaryLabel,
+    sentenceNumber,
+    retriesAttempted: maxRetries,
+    lastError: primaryError || lastError,
+  });
+  const finalError = new Error(finalMessage);
+  finalError.sentenceNumber = sentenceNumber;
+  finalError.providerId = primarySession.providerId;
+  throw finalError;
+}
+
+function buildAdHocLockedSession({ ttsProvider, voiceProfile = {}, settings = {} }) {
+  const settingsSnapshot = Object.freeze({ ...(settings || {}) });
+  const cacheMeta = Object.freeze(
+    typeof ttsProvider.resolveCacheMetadata === "function"
+      ? { ...ttsProvider.resolveCacheMetadata({ voiceProfile: voiceProfile || {}, settings: settingsSnapshot }) }
+      : {
+          provider: ttsProvider.id || "",
+          model: "",
+          voice: "",
+          instructions: "",
+          extension: ttsProvider.defaultExtension || ".mp3",
+        },
+  );
+  const lockedVoice = String(cacheMeta.voice || "");
+  const lockedVoiceProfile = Object.freeze({
+    ...(voiceProfile || {}),
+    ...(ttsProvider.id === "edge" || ttsProvider.id === "azure"
+      ? { edgeVoice: lockedVoice, azureVoice: lockedVoice }
+      : {}),
+    ...(ttsProvider.id === "custom" ? { customTtsVoice: lockedVoice } : {}),
+  });
+
+  return Object.freeze({
+    providerId: cacheMeta.provider || ttsProvider.id || "",
+    providerLabel: ttsProvider.label || getProviderChineseTitle(ttsProvider.id),
+    provider: ttsProvider,
+    voice: lockedVoice,
+    cacheMeta,
+    lockedVoiceProfile,
+    settingsSnapshot,
+    fallbackSessions: Object.freeze([]),
+  });
+}
+
 export async function synthesizeSlideBySentence({
   slide,
   provider,
@@ -355,22 +580,30 @@ export async function synthesizeSlideBySentence({
   ttsProvider = null,
   voiceProfile = null,
   settings = null,
+  lockedSession = null,
+  retryDelaysMs = DEFAULT_TTS_RETRY_DELAYS_MS,
+  sleepImpl = defaultSleep,
+  onLog = null,
+  onFallback = null,
 }) {
   const sentences = splitNarrationIntoSentences(slide?.narration || "");
   if (sentences.length === 0) {
     throw new Error(`幻灯片 ${slide?.id || ""} 没有可生成语音的文稿。`);
   }
 
-  const resolvedMeta =
-    ttsProvider && typeof ttsProvider.resolveCacheMetadata === "function"
-      ? ttsProvider.resolveCacheMetadata({ voiceProfile: voiceProfile || {}, settings: settings || {} })
-      : null;
+  // 一轮渲染开始时锁定一次生效音色与配置快照，整页所有句子共用同一个不可变会话常量
+  const activeSession =
+    lockedSession ||
+    (ttsProvider && typeof ttsProvider.synthesizeSentence === "function"
+      ? buildAdHocLockedSession({ ttsProvider, voiceProfile, settings })
+      : null);
 
-  const effectiveProvider = provider || resolvedMeta?.provider || ttsProvider?.id || "";
+  const resolvedMeta = activeSession?.cacheMeta || null;
+  const effectiveProvider = provider || resolvedMeta?.provider || activeSession?.providerId || ttsProvider?.id || "";
   const effectiveModel = model !== undefined ? model : resolvedMeta?.model || "";
   const effectiveVoice = voice !== undefined ? voice : resolvedMeta?.voice || "";
   const effectiveInstructions = instructions !== undefined ? instructions : resolvedMeta?.instructions || "";
-  const effectiveExtension = resolvedMeta?.extension || ttsProvider?.defaultExtension || sentenceExtension || ".wav";
+  const effectiveExtension = resolvedMeta?.extension || ttsProvider?.defaultExtension || sentenceExtension || ".mp3";
 
   await fs.mkdir(ttsCacheDir, { recursive: true });
   await fs.mkdir(generatedAudioDir, { recursive: true });
@@ -381,75 +614,113 @@ export async function synthesizeSlideBySentence({
   const sentenceEntries = [];
   const sentencePaths = [];
   const sentenceKeys = [];
+  const fallbackEvents = [];
+  const logs = [];
   let cacheHits = 0;
 
-  for (const sentence of sentences) {
-    const key = buildSentenceTtsCacheKey({
+  const recordLog = (entry) => {
+    logs.push(entry);
+    onLog?.(entry);
+  };
+
+  for (let sentenceIndex = 0; sentenceIndex < sentences.length; sentenceIndex += 1) {
+    const sentence = sentences[sentenceIndex];
+    const sentenceNumber = sentenceIndex + 1;
+    const primaryKey = buildSentenceTtsCacheKey({
       provider: effectiveProvider,
       model: effectiveModel,
       voice: effectiveVoice,
       instructions: effectiveInstructions,
       sentence,
     });
-    sentenceKeys.push(key);
-    const cachedPath = path.join(ttsCacheDir, `${key}${effectiveExtension}`);
-    const metaPath = path.join(ttsCacheDir, `${key}.meta.json`);
+    const primaryCachedPath = path.join(ttsCacheDir, `${primaryKey}${effectiveExtension}`);
+    const primaryMetaPath = path.join(ttsCacheDir, `${primaryKey}.meta.json`);
+
+    let finalKey = primaryKey;
+    let finalCachedPath = primaryCachedPath;
     let wordBoundaries = [];
     let reportedDurationMs = 0;
 
-    if (await fileExists(cachedPath)) {
+    if (await fileExists(primaryCachedPath)) {
       cacheHits += 1;
-      await touchFileForLru(cachedPath);
-      const cachedMeta = await readCachedSentenceMetadata(metaPath);
+      await touchFileForLru(primaryCachedPath);
+      const cachedMeta = await readCachedSentenceMetadata(primaryMetaPath);
       wordBoundaries = cachedMeta.wordBoundaries;
       reportedDurationMs = cachedMeta.durationMs;
       if (wordBoundaries.length > 0) {
-        await touchFileForLru(metaPath);
+        await touchFileForLru(primaryMetaPath);
       }
-    } else {
-      const tempPath = path.join(ttsCacheDir, `.${key}-${randomUUID().slice(0, 8)}.tmp${effectiveExtension}`);
-      try {
-        if (ttsProvider && typeof ttsProvider.synthesizeSentence === "function") {
-          const synthResult = await ttsProvider.synthesizeSentence({
+    } else if (activeSession) {
+      const outcome = await synthesizeSentenceWithResilience({
+        sentence,
+        sentenceNumber,
+        primarySession: activeSession,
+        fallbackSessions: activeSession.fallbackSessions || [],
+        createTempPath: (provId, ext) =>
+          path.join(ttsCacheDir, `.${provId}-${primaryKey.slice(0, 12)}-${randomUUID().slice(0, 8)}.tmp${ext}`),
+        ffmpegBin,
+        retryDelaysMs,
+        sleepImpl,
+        onLog: recordLog,
+        onFallback: (event) => {
+          fallbackEvents.push(event);
+          onFallback?.(event);
+        },
+      });
+
+      const usedMeta = outcome.session?.cacheMeta || resolvedMeta;
+      const usedExtension = usedMeta?.extension || effectiveExtension;
+      finalKey = outcome.fallbackUsed
+        ? buildSentenceTtsCacheKey({
+            provider: usedMeta?.provider || outcome.session.providerId,
+            model: usedMeta?.model || "",
+            voice: usedMeta?.voice || outcome.session.voice || "",
+            instructions: usedMeta?.instructions || "",
             sentence,
-            voiceProfile: voiceProfile || {},
-            settings: settings || {},
-            targetPath: tempPath,
-            ffmpegBin,
-          });
-          const producedPath = synthResult?.audioPath || tempPath;
-          if (producedPath !== cachedPath) {
-            await fs.rename(producedPath, cachedPath);
-          }
-          if (Array.isArray(synthResult?.wordBoundaries) && synthResult.wordBoundaries.length > 0) {
-            wordBoundaries = synthResult.wordBoundaries;
-          }
-          if (Number.isFinite(Number(synthResult?.durationMs)) && Number(synthResult?.durationMs) > 0) {
-            reportedDurationMs = Number(synthResult.durationMs);
-          }
-          if (wordBoundaries.length > 0 || reportedDurationMs > 0) {
-            await fs
-              .writeFile(
-                metaPath,
-                JSON.stringify({ wordBoundaries, durationMs: reportedDurationMs }),
-                "utf8",
-              )
-              .catch(() => undefined);
-          }
-        } else if (typeof synthesizeSentenceToFile === "function") {
-          await synthesizeSentenceToFile(sentence, tempPath);
-          await fs.rename(tempPath, cachedPath);
-        } else {
-          throw new Error("缺少有效的逐句语音合成实现。");
+          })
+        : primaryKey;
+      finalCachedPath = path.join(ttsCacheDir, `${finalKey}${usedExtension}`);
+      const finalMetaPath = path.join(ttsCacheDir, `${finalKey}.meta.json`);
+
+      try {
+        if (outcome.producedPath !== finalCachedPath) {
+          await fs.rename(outcome.producedPath, finalCachedPath);
         }
+        if (Array.isArray(outcome.synthResult?.wordBoundaries) && outcome.synthResult.wordBoundaries.length > 0) {
+          wordBoundaries = outcome.synthResult.wordBoundaries;
+        }
+        if (Number.isFinite(Number(outcome.synthResult?.durationMs)) && Number(outcome.synthResult?.durationMs) > 0) {
+          reportedDurationMs = Number(outcome.synthResult.durationMs);
+        }
+        if (wordBoundaries.length > 0 || reportedDurationMs > 0) {
+          await fs
+            .writeFile(
+              finalMetaPath,
+              JSON.stringify({ wordBoundaries, durationMs: reportedDurationMs }),
+              "utf8",
+            )
+            .catch(() => undefined);
+        }
+      } finally {
+        if (outcome.tempPath && outcome.tempPath !== finalCachedPath) {
+          await fs.unlink(outcome.tempPath).catch(() => undefined);
+        }
+      }
+    } else if (typeof synthesizeSentenceToFile === "function") {
+      const tempPath = path.join(ttsCacheDir, `.${primaryKey}-${randomUUID().slice(0, 8)}.tmp${effectiveExtension}`);
+      try {
+        await synthesizeSentenceToFile(sentence, tempPath);
+        await fs.rename(tempPath, primaryCachedPath);
       } finally {
         await fs.unlink(tempPath).catch(() => undefined);
       }
+    } else {
+      throw new Error("缺少有效的逐句语音合成实现。");
     }
 
     let durationSec = 0;
     try {
-      durationSec = await measureAudioDurationSec(cachedPath, { ffmpegBin });
+      durationSec = await measureAudioDurationSec(finalCachedPath, { ffmpegBin });
     } catch (measureError) {
       if (reportedDurationMs > 0) {
         durationSec = reportedDurationMs / 1000;
@@ -458,10 +729,11 @@ export async function synthesizeSlideBySentence({
       }
     }
 
-    sentencePaths.push(cachedPath);
+    sentenceKeys.push(finalKey);
+    sentencePaths.push(finalCachedPath);
     sentenceEntries.push({
       text: sentence,
-      cacheKey: key,
+      cacheKey: finalKey,
       durationSec,
       wordBoundaries,
     });
@@ -516,5 +788,8 @@ export async function synthesizeSlideBySentence({
     sentencePauseMs: safeSentencePauseMs,
     slidePauseMs: safeSlidePauseMs,
     provider: effectiveProvider,
+    voice: effectiveVoice,
+    fallbackEvents,
+    logs,
   };
 }

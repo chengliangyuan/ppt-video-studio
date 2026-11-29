@@ -128,6 +128,9 @@ export function buildProjectSummary(project, options = {}) {
   const savedAt = String(options.savedAt || safeProject.updatedAt || safeProject.librarySavedAt || safeProject.createdAt || "");
   const videoExport = options.videoExport ?? safeProject.videoExport ?? null;
   const exportedAt = String(options.exportedAt || videoExport?.exportedAt || safeProject.completedAt || "");
+  const rawTtsProvider = String(safeProject.ttsProvider || "").trim().toLowerCase();
+  const normalizedTtsProvider =
+    rawTtsProvider === "edge" || rawTtsProvider === "azure" || rawTtsProvider === "custom" ? rawTtsProvider : "";
 
   return {
     id,
@@ -136,8 +139,9 @@ export function buildProjectSummary(project, options = {}) {
     sourceFileName: String(safeProject.sourceFileName || ""),
     slideCount: Array.isArray(safeProject.slides) ? safeProject.slides.length : 0,
     totalDurationSec: buildTotalDuration(safeProject),
-    voiceId: String(safeProject.voiceId || ""),
-    qwenFixedVoice: String(safeProject.qwenFixedVoice || ""),
+    ttsProvider: normalizedTtsProvider,
+    edgeVoice: String(safeProject.edgeVoice || "").trim(),
+    customTtsVoice: String(safeProject.customTtsVoice || "").trim(),
     transition: String(safeProject.transition || "fade"),
     bgmEnabled: Boolean(safeProject.bgmEnabled),
     bgmFileName: String(safeProject.bgmFileName || ""),
@@ -446,6 +450,18 @@ export async function getProject(projectsDir, projectId, options = {}) {
   }
 
   const project = raw?.project || raw;
+  if (project && typeof project === "object") {
+    const rawProvider = String(project.ttsProvider || "").trim().toLowerCase();
+    const hadLegacyQwen = rawProvider === "qwen" || Boolean(project.voiceId) || Boolean(project.qwenFixedVoice);
+    if (rawProvider === "edge" || rawProvider === "azure" || rawProvider === "custom") {
+      project.ttsProvider = rawProvider;
+    } else {
+      project.ttsProvider = "";
+    }
+    project.edgeVoice = String(project.edgeVoice || "").trim() || (hadLegacyQwen ? "zh-CN-XiaoxiaoNeural" : "");
+    delete project.voiceId;
+    delete project.qwenFixedVoice;
+  }
   let snapshots = await listSnapshotFilesInDir(path.join(projectDir, "snapshots"), projectId, "/api/projects");
   if (snapshots.length === 0 && options.fastRenderSnapshotsDir) {
     snapshots = await listSnapshotFilesInDir(options.fastRenderSnapshotsDir, projectId, "/api/render/snapshots");

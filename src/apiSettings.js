@@ -1,5 +1,8 @@
 import { EDGE_TTS_VOICES } from "./studioModel.js";
 
+export const AZURE_SPEECH_SETTINGS_DESCRIPTION =
+  "不填 Key 时，使用 Edge 免费朗读接口：无需注册、完全免费，但它是非官方接口，微软变更规则时可能暂时不可用。填入你自己的 Azure Speech Key 和区域后，自动切换到微软官方接口：每月有 50 万字符免费额度（约 11 小时语音），超出部分按量计费、走你自己的 Azure 账户。Key 只保存在这台设备本地，不会发送到 Azure 接口以外的任何地方。";
+
 export async function openApiSettings(onSaved) {
   if (document.querySelector(".api-settings-dialog")) return;
   const edgeVoiceOptionsHtml = EDGE_TTS_VOICES.map(
@@ -24,9 +27,9 @@ export async function openApiSettings(onSaved) {
         </div>
       </fieldset>
       <fieldset disabled>
-        <legend>千问 / 阿里云百炼 · 语音、视觉写稿与备用润色</legend>
+        <legend>千问 / 阿里云百炼 · 视觉写稿与备用润色</legend>
         <label class="field"><span data-status="qwen">API Key</span><input type="password" name="dashscopeApiKey" autocomplete="new-password" maxlength="512" placeholder="填写或替换密钥（中国内地服务）" /></label>
-        <label class="api-clear"><input type="checkbox" name="clearQwenKey" />删除已保存的千问密钥</label>
+        <label class="api-clear"><input type="checkbox" name="clearQwenKey" />删除已保存的百炼密钥</label>
         <div class="api-settings-grid">
           <label class="field"><span>文字模型 ID</span><input name="qwenTextModel" maxlength="128" /></label>
           <label class="field"><span>视觉模型 ID（图文页看图写稿）</span><input name="qwenVlModel" maxlength="128" placeholder="qwen-vl-plus" /></label>
@@ -34,31 +37,32 @@ export async function openApiSettings(onSaved) {
         <label class="field"><span>图文页触发看图写稿的正文字数阈值（默认 30 字）</span><input type="number" name="visionMinTextLength" min="0" max="500" step="5" /></label>
       </fieldset>
       <fieldset disabled>
+        <legend>Azure Speech（微软官方语音）</legend>
+        <p class="api-settings-note">${AZURE_SPEECH_SETTINGS_DESCRIPTION}</p>
+        <div class="api-settings-grid">
+          <label class="field"><span data-status="azure">Azure Speech Key</span><input type="password" name="azureKey" autocomplete="new-password" maxlength="512" placeholder="填写或替换 Azure Speech Key" /></label>
+          <label class="field"><span>服务区域（Region，如 eastasia）</span><input name="azureRegion" maxlength="64" placeholder="例如 eastasia" /></label>
+        </div>
+        <label class="api-clear"><input type="checkbox" name="clearAzureKey" />删除已保存的 Azure Speech Key</label>
+      </fieldset>
+      <fieldset disabled>
         <legend>语音引擎（TTS）· 全局默认</legend>
         <label class="field">
           <span>语音引擎</span>
           <select name="ttsProvider" data-tts-provider-select>
-            <option value="qwen">千问（阿里云百炼，默认）</option>
-            <option value="edge">Edge（微软免费神经语音，免 API Key）</option>
+            <option value="edge">Edge 免费（未填 Azure Key 时默认）</option>
+            <option value="azure">Azure Speech（微软官方接口，填 Key 与区域后自动切换）</option>
             <option value="custom">自定义（OpenAI /v1/audio/speech 兼容）</option>
           </select>
         </label>
-        <p class="api-settings-note">项目右侧栏也可按单个课件覆盖全局默认语音引擎与音色。</p>
+        <p class="api-settings-note" data-tts-effective-hint>默认使用 Edge 免费神经语音；项目右侧栏可按单个课件覆盖语音引擎与音色。</p>
 
-        <div class="tts-provider-panel" data-tts-panel="qwen">
+        <div class="tts-provider-panel" data-tts-panel="microsoft">
           <div class="api-settings-grid">
-            <label class="field"><span>千问语音模型 ID</span><input name="qwenTtsModel" maxlength="128" /></label>
-            <label class="field"><span>千问默认声音 ID</span><input name="qwenTtsVoice" maxlength="128" /></label>
+            <label class="field"><span>默认中文神经音色（Edge / Azure 共用）</span><select name="edgeTtsVoice">${edgeVoiceOptionsHtml}</select></label>
+            <label class="field"><span>语速（如 +0%、+10%、-10%）</span><input name="edgeTtsRate" maxlength="16" placeholder="+0%" /></label>
           </div>
-          <label class="field"><span>默认语音风格指令（仅 instruct 模型支持）</span><textarea name="qwenTtsInstructions" rows="3" maxlength="4000"></textarea></label>
-        </div>
-
-        <div class="tts-provider-panel" data-tts-panel="edge" hidden>
-          <div class="api-settings-grid">
-            <label class="field"><span>Edge 中文音色</span><select name="edgeTtsVoice">${edgeVoiceOptionsHtml}</select></label>
-            <label class="field"><span>Edge 语速（如 +0%、+10%、-10%）</span><input name="edgeTtsRate" maxlength="16" placeholder="+0%" /></label>
-          </div>
-          <p class="api-settings-note">Edge 语音通过微软在线端点免费合成，需服务器可访问外网；网络异常时会明确报错并提示切换回千问。</p>
+          <p class="api-settings-note">Edge 免费与 Azure Speech 共用同一批微软中文神经音色，切换引擎时自动保留同名音色；逐句合成支持失败自动重试与兜底。</p>
         </div>
 
         <div class="tts-provider-panel" data-tts-panel="custom" hidden>
@@ -95,12 +99,14 @@ export async function openApiSettings(onSaved) {
   const fontStatus = dialog.querySelector("[data-font-status]");
   const fontList = dialog.querySelector("[data-font-list]");
   const ttsProviderSelect = dialog.querySelector("[data-tts-provider-select]");
+  const ttsEffectiveHint = dialog.querySelector("[data-tts-effective-hint]");
   const ttsPanels = Array.from(dialog.querySelectorAll("[data-tts-panel]"));
 
   function syncTtsProviderPanels(providerValue) {
-    const active = providerValue || ttsProviderSelect?.value || "qwen";
+    const active = providerValue || ttsProviderSelect?.value || "edge";
+    const panelKey = active === "custom" ? "custom" : "microsoft";
     ttsPanels.forEach((panel) => {
-      panel.hidden = panel.getAttribute("data-tts-panel") !== active;
+      panel.hidden = panel.getAttribute("data-tts-panel") !== panelKey;
     });
   }
 
@@ -182,17 +188,42 @@ export async function openApiSettings(onSaved) {
     }
     form.elements.deepseekApiKey.value = "";
     form.elements.dashscopeApiKey.value = "";
+    if (form.elements.azureKey) form.elements.azureKey.value = "";
     if (form.elements.customTtsApiKey) form.elements.customTtsApiKey.value = "";
     form.elements.clearDeepseekKey.checked = false;
     form.elements.clearQwenKey.checked = false;
+    if (form.elements.clearAzureKey) form.elements.clearAzureKey.checked = false;
     if (form.elements.clearCustomTtsKey) form.elements.clearCustomTtsKey.checked = false;
     dialog.querySelector('[data-status="deepseek"]').textContent = `API Key · ${settings.deepseekConfigured ? "已配置" : "未配置"}`;
     dialog.querySelector('[data-status="qwen"]').textContent = `API Key · ${settings.qwenConfigured ? "已配置" : "未配置"}`;
+    const azureStatusEl = dialog.querySelector('[data-status="azure"]');
+    if (azureStatusEl) {
+      azureStatusEl.textContent = `Azure Speech Key · ${settings.azureConfigured ? "已配置" : "未配置"}`;
+    }
     const customKeyLabel = dialog.querySelector('[data-status="customTts"]');
     if (customKeyLabel) {
       customKeyLabel.textContent = `API Key（可选） · ${settings.customTtsApiKeyConfigured ? "已配置" : "未配置"}`;
     }
-    syncTtsProviderPanels(settings.ttsProvider || "qwen");
+
+    const azureReady = Boolean(settings.azureReady);
+    const azureOption = ttsProviderSelect?.querySelector('option[value="azure"]');
+    if (azureOption) {
+      azureOption.disabled = !azureReady;
+    }
+
+    const effectiveProvider = settings.ttsProvider || (azureReady ? "azure" : "edge");
+    if (ttsProviderSelect) {
+      ttsProviderSelect.value = effectiveProvider;
+    }
+    if (ttsEffectiveHint) {
+      ttsEffectiveHint.textContent =
+        effectiveProvider === "azure"
+          ? `当前全局生效：Azure Speech（区域：${settings.azureRegion || ""}）；失败重试后自动兜底至 Edge 免费。`
+          : effectiveProvider === "custom"
+            ? "当前全局生效：自定义（OpenAI 兼容）语音引擎；项目右侧栏可按单个课件覆盖。"
+            : "当前全局生效：Edge 免费神经语音（无需 Key）；上方填入 Azure Key 与区域后将自动切换为官方接口。";
+    }
+    syncTtsProviderPanels(effectiveProvider);
   }
 
   form.addEventListener("submit", async (event) => {
@@ -201,6 +232,7 @@ export async function openApiSettings(onSaved) {
     const patch = Object.fromEntries(new FormData(form));
     patch.clearDeepseekKey = form.elements.clearDeepseekKey.checked;
     patch.clearQwenKey = form.elements.clearQwenKey.checked;
+    patch.clearAzureKey = Boolean(form.elements.clearAzureKey?.checked);
     patch.clearCustomTtsKey = Boolean(form.elements.clearCustomTtsKey?.checked);
     status.textContent = "正在保存...";
     try {
@@ -227,7 +259,7 @@ export async function openApiSettings(onSaved) {
     populate(await response.json());
     dialog.querySelectorAll("fieldset").forEach((fieldset) => { fieldset.disabled = false; });
     saveButton.disabled = false;
-    status.textContent = "模型 ID 与语音引擎可随时切换；Edge 免费引擎无需密钥。";
+    status.textContent = "默认使用 Edge 免费引擎（无需密钥）；填写 Azure Speech Key 与区域后自动升级官方接口。";
   } catch (error) {
     status.textContent = error.message;
   }

@@ -64,7 +64,10 @@ test("buildProjectFromDeck creates editable slide drafts with narration", () => 
 
   assert.equal(project.title, sampleDeck.deckTitle);
   assert.equal(project.slides.length, 2);
-  assert.equal(project.qwenFixedVoice, "");
+  assert.equal(project.ttsProvider, "");
+  assert.equal(project.edgeVoice, "");
+  assert.equal("voiceId" in project, false);
+  assert.equal("qwenFixedVoice" in project, false);
   assert.equal(project.videoExportMode, "compatible");
   assert.equal(project.contentSourceFileName, "sample.pptx");
   assert.equal(project.visualSourceFileName, "sample.pptx");
@@ -100,6 +103,41 @@ test("normalizeProjectDraft remains compatible with legacy uploaded-pdf manifest
   assert.equal(normalized.slides.length, 1);
 });
 
+test("normalizeProjectDraft migrates legacy ttsProvider='qwen', voiceId, and qwenFixedVoice safely to default Edge voice", () => {
+  const legacyQwenProject = {
+    id: "legacy-qwen-1",
+    title: "旧千问课件",
+    sourceFileName: "legacy-qwen.pptx",
+    ttsProvider: "qwen",
+    voiceId: "ranran",
+    qwenFixedVoice: "Elias",
+    slides: [
+      { id: "s1", index: 1, title: "封面", narration: "旧千问项目口播稿" },
+      { id: "s2", index: 2, title: "正文", narration: "第二页内容" },
+    ],
+  };
+
+  const normalized = normalizeProjectDraft(legacyQwenProject);
+  assert.equal(normalized.id, "legacy-qwen-1");
+  assert.equal(normalized.ttsProvider, "");
+  assert.equal(normalized.edgeVoice, "zh-CN-XiaoxiaoNeural");
+  assert.equal("voiceId" in normalized, false);
+  assert.equal("qwenFixedVoice" in normalized, false);
+  assert.equal(normalized.slides.length, 2);
+  assert.equal(normalized.slides[0].narration, "旧千问项目口播稿");
+
+  // Preserves explicit Edge voice if legacy project already had one
+  const legacyWithEdgeVoice = normalizeProjectDraft({
+    id: "legacy-qwen-2",
+    ttsProvider: "qwen",
+    voiceId: "jingbo",
+    edgeVoice: "zh-CN-YunyangNeural",
+    slides: [{ id: "s1", narration: "测试" }],
+  });
+  assert.equal(legacyWithEdgeVoice.ttsProvider, "");
+  assert.equal(legacyWithEdgeVoice.edgeVoice, "zh-CN-YunyangNeural");
+});
+
 test("buildRenderPlan summarizes the whole render task", () => {
   const project = buildProjectFromDeck(sampleDeck, { sourceFileName: sampleDeck.fileName });
   const plan = buildRenderPlan(project);
@@ -109,7 +147,10 @@ test("buildRenderPlan summarizes the whole render task", () => {
   assert.equal(plan.project.renderMode, "ppt-origin-frame");
   assert.equal(plan.project.contentSourceFileName, "sample.pptx");
   assert.equal(plan.project.visualSourceFileName, "sample.pptx");
-  assert.equal(plan.project.qwenFixedVoice, "");
+  assert.equal(plan.project.ttsProvider, "");
+  assert.equal(plan.project.edgeVoice, "");
+  assert.equal("voiceId" in plan.project, false);
+  assert.equal("qwenFixedVoice" in plan.project, false);
   assert.equal(plan.project.videoExportMode, "compatible");
   assert.equal(plan.project.contentTrack.strategy, "pptx-xml");
   assert.equal(plan.project.visualTrack.strategy, "native-preview");
@@ -230,7 +271,9 @@ test("normalizeProjectDraft backfills narration audit fields for older drafts", 
   assert.equal(legacyDraft.slides[0].narrationReviewStatus, NARRATION_REVIEW_STATUS.DRAFT);
   assert.equal(legacyDraft.contentSourceFileName, "");
   assert.equal(legacyDraft.visualSourceFileName, "");
-  assert.equal(legacyDraft.qwenFixedVoice, "");
+  assert.equal(legacyDraft.ttsProvider, "");
+  assert.equal(legacyDraft.edgeVoice, "");
+  assert.equal("qwenFixedVoice" in legacyDraft, false);
   assert.equal(legacyDraft.videoExportMode, "compatible");
   assert.equal(legacyDraft.contentTrack.strategy, "pptx-xml");
   assert.equal(legacyDraft.visualTrack.strategy, "native-preview");
