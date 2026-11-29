@@ -40,14 +40,15 @@ import {
 } from "./nativePreview.js";
 import { createPdfPreviewSnapshots, preparePdfPreviewFile, preparePdfPreviewSource, revokePdfPreviewSource } from "./pdfPreview.js";
 import {
+  buildExportDownloadUrl,
+  listServerExports,
+  pollServerRenderJob,
   preloadAudioAssets,
   renderProjectToVideo,
-  saveVideoToDownloads,
-  supportsLocalVideoRender,
-  transcodeVideoToMp4,
 } from "./videoRenderer.js";
 
 const STORAGE_KEY = "ppt-video-studio-draft";
+const ACTIVE_RENDER_JOB_STORAGE_KEY = "ppt-video-studio-active-render-job";
 const APP = document.getElementById("app");
 const PREVIEW_TICK_MS = 120;
 const SNAPSHOT_IMPORT_LEAD_COUNT = 1;
@@ -99,6 +100,8 @@ const state = {
     message: "",
     slideIndex: 0,
     totalSlides: 0,
+    jobId: "",
+    error: "",
   },
   preview: {
     mode: "idle",
@@ -135,6 +138,7 @@ const state = {
   },
   renderEngine: {
     loading: false,
+    platform: "",
     available: false,
     binaryPath: "",
     sourceLabel: "",
@@ -150,6 +154,11 @@ const state = {
     },
   },
   library: {
+    items: [],
+    loading: false,
+    error: "",
+  },
+  exports: {
     items: [],
     loading: false,
     error: "",
@@ -428,6 +437,95 @@ function renderNativePreviewTaskMarkup() {
   `;
 }
 
+function isMacOsClient() {
+  const platform = String(navigator?.userAgentData?.platform || navigator?.platform || "");
+  const userAgent = String(navigator?.userAgent || "");
+  return /mac/i.test(platform) || /Macintosh|Mac OS X/i.test(userAgent);
+}
+
+function supportsQuickLookLeadPreview() {
+  const serverPlatform = String(state.renderEngine.platform || "").trim().toLowerCase();
+  if (serverPlatform) {
+    return serverPlatform === "darwin";
+  }
+  return isMacOsClient();
+}
+
+function formatFileSize(sizeBytes) {
+  const bytes = Math.max(0, Number(sizeBytes) || 0);
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function triggerExportDownload(downloadUrl, fileName) {
+  if (!downloadUrl) {
+    return;
+  }
+  const link = document.createElement("a");
+  link.href = downloadUrl;
+  if (fileName) {
+    link.download = fileName;
+  }
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function saveActiveRenderJobMeta(meta) {
+  try {
+    localStorage.setItem(ACTIVE_RENDER_JOB_STORAGE_KEY, JSON.stringify(meta));
+  } catch (error) {
+    console.warn("Failed to persist active render job", error);
+  }
+}
+
+function loadActiveRenderJobMeta() {
+  try {
+    const raw = localStorage.getItem(ACTIVE_RENDER_JOB_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveRenderJobMeta() {
+  try {
+    localStorage.removeItem(ACTIVE_RENDER_JOB_STORAGE_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+async function refreshExportFiles(options = {}) {
+  state.exports.loading = true;
+  state.exports.error = "";
+  if (options.render !== false) {
+    render();
+  }
+
+  try {
+    state.exports.items = await listServerExports();
+  } catch (error) {
+    console.error(error);
+    state.exports.items = [];
+    state.exports.error = error instanceof Error ? error.message : "历史成品列表读取失败。";
+  } finally {
+    state.exports.loading = false;
+    if (options.render !== false) {
+      render();
+    }
+  }
+}
+
 async function loadRenderEngineStatus() {
   state.renderEngine.loading = true;
   render();
@@ -441,6 +539,7 @@ async function loadRenderEngineStatus() {
 
     state.renderEngine = {
       loading: false,
+      platform: String(payload.platform || ""),
       available: Boolean(payload.available),
       binaryPath: String(payload.binaryPath || ""),
       sourceLabel: String(payload.sourceLabel || ""),
@@ -458,6 +557,7 @@ async function loadRenderEngineStatus() {
   } catch (error) {
     state.renderEngine = {
       loading: false,
+      platform: "",
       available: false,
       binaryPath: "",
       sourceLabel: "渲染内核状态读取失败",
@@ -1116,6 +1216,10 @@ async function getPreparedRangeVisualSource(project, requestedIndices) {
     return getPreparedVisualSource({ project });
   }
 
+  if (!supportsQuickLookLeadPreview()) {
+    return null;
+  }
+
   const normalizedIndices = normalizeRequestedPreviewIndices(project, requestedIndices);
   if (!sourcePptxBytes || normalizedIndices.length === 0) {
     return null;
@@ -1198,6 +1302,7 @@ async function getPreparedVisualSource(options = {}) {
   }
 
   if (
+    supportsQuickLookLeadPreview() &&
     requestedIndices.length > 0 &&
     requestedIndices.length <= NATIVE_PREVIEW_RANGE_MAX_SLIDES &&
     nativePreviewBundlePromise &&
@@ -2228,6 +2333,183 @@ function buildGenerationOutput() {
   render();
 }
 
+async function finalizeServerVideoExport(result, project, options = {}) {
+  const savedPath = result.savedPath ?? "";
+  const savedFileName = result.fileName || "video.mp4";
+  const sizeBytes = Number(result.sizeBytes || 0);
+  const exportedMimeType = result.mimeType || "video/mp4";
+  const exportMode = result.exportMode || project?.videoExportMode || "compatible";
+  const downloadUrl = result.downloadUrl || buildExportDownloadUrl(savedFileName);
+  const mergeStrategy = result.mergeStrategy || "copy";
+  const mergeFallbackReason = result.mergeFallbackReason || "";
+
+  const fallbackNote =
+    mergeStrategy === "reencode-fallback"
+      ? "（无损合并失败，已自动回退一次重编码合并）"
+      : "";
+  const exportNotice =
+    exportMode === "fast"
+      ? `视频已按快速模式合成完成${fallbackNote}：${savedFileName}`
+      : `视频已按兼容模式合成完成${fallbackNote}：${savedFileName}`;
+
+  const videoExportRecord = {
+    exportedAt: new Date().toISOString(),
+    fileName: savedFileName,
+    mimeType: exportedMimeType,
+    sizeBytes,
+    savedPath,
+    downloadUrl,
+    exportMode,
+    mergeStrategy,
+    mergeFallbackReason,
+  };
+  state.videoExport = videoExportRecord;
+
+  if (options.autoDownload !== false) {
+    triggerExportDownload(downloadUrl, savedFileName);
+  }
+
+  await refreshExportFiles({ render: false });
+
+  let librarySaved = false;
+  if (project && getSnapshotCount(project) > 0) {
+    try {
+      const libraryResult = await saveCurrentProjectToLibrary({
+        silentNotice: true,
+        silentError: true,
+        showBusy: false,
+        videoExport: videoExportRecord,
+        exportedAt: videoExportRecord.exportedAt,
+      });
+      librarySaved = Boolean(libraryResult);
+    } catch (libraryError) {
+      console.error(libraryError);
+    }
+  }
+
+  state.renderJob = {
+    status: "idle",
+    phase: "idle",
+    progress: 0,
+    message: "",
+    slideIndex: 0,
+    totalSlides: 0,
+    jobId: "",
+    error: "",
+  };
+  render();
+  setNotice(librarySaved ? `${exportNotice}，已触发下载并保存到已完成列表。` : `${exportNotice}，已开始下载。`);
+}
+
+async function resumePendingServerRenderJob() {
+  const activeMeta = loadActiveRenderJobMeta();
+  if (!activeMeta?.jobId || state.renderJob.status === "running") {
+    return;
+  }
+
+  try {
+    const response = await fetch(`/api/render/jobs/${encodeURIComponent(activeMeta.jobId)}`, {
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      clearActiveRenderJobMeta();
+      return;
+    }
+
+    const job = await response.json().catch(() => null);
+    if (!job) {
+      clearActiveRenderJobMeta();
+      return;
+    }
+
+    const project = getProject();
+    const matchedProject = project && project.id === activeMeta.projectId ? project : null;
+
+    if (job.status === "done" && job.result) {
+      clearActiveRenderJobMeta();
+      await finalizeServerVideoExport(
+        {
+          directSaved: true,
+          jobId: activeMeta.jobId,
+          ...job.result,
+        },
+        matchedProject,
+        { autoDownload: false },
+      );
+      return;
+    }
+
+    if (job.status === "error") {
+      clearActiveRenderJobMeta();
+      const message = job.error || "上次后台视频渲染任务失败，请重试。";
+      state.error = message;
+      state.renderJob = {
+        status: "error",
+        phase: "error",
+        progress: Number(job.progress || 0) / 100,
+        message,
+        slideIndex: 0,
+        totalSlides: matchedProject?.slides?.length || 0,
+        jobId: activeMeta.jobId,
+        error: message,
+      };
+      render();
+      return;
+    }
+
+    if (job.status === "queued" || job.status === "running") {
+      state.renderJob = {
+        status: "running",
+        phase: job.phase || "rendering",
+        progress: Number(job.progress || 0) / 100,
+        message: job.message || "已恢复后台视频渲染任务进度...",
+        slideIndex: matchedProject?.slides?.length || 0,
+        totalSlides: matchedProject?.slides?.length || 0,
+        jobId: activeMeta.jobId,
+        error: "",
+      };
+      render();
+
+      const result = await pollServerRenderJob(activeMeta.jobId, {
+        totalSlides: matchedProject?.slides?.length || 0,
+        defaultFileName: activeMeta.fileName || "video.mp4",
+        defaultExportMode: activeMeta.exportMode || "compatible",
+        progressRange: [0, 1],
+        onProgress(progress) {
+          state.renderJob = {
+            status: "running",
+            phase: progress.phase ?? state.renderJob.phase,
+            progress: progress.progress ?? state.renderJob.progress,
+            message: progress.message ?? state.renderJob.message,
+            slideIndex: progress.slideIndex ?? state.renderJob.slideIndex,
+            totalSlides: progress.totalSlides ?? state.renderJob.totalSlides,
+            jobId: activeMeta.jobId,
+            error: "",
+          };
+          render();
+        },
+      });
+      clearActiveRenderJobMeta();
+      await finalizeServerVideoExport(result, matchedProject, { autoDownload: false });
+    }
+  } catch (error) {
+    clearActiveRenderJobMeta();
+    const message = error instanceof Error ? error.message : "后台视频渲染任务失败，请重试。";
+    state.error = message;
+    state.renderJob = {
+      status: "error",
+      phase: "error",
+      progress: state.renderJob.progress || 0,
+      message,
+      slideIndex: state.renderJob.slideIndex || 0,
+      totalSlides: state.renderJob.totalSlides || 0,
+      jobId: activeMeta.jobId,
+      error: message,
+    };
+    render();
+  }
+}
+
 async function generateVideoFile() {
   const project = getProject();
   if (!project || state.renderJob.status === "running") {
@@ -2240,21 +2522,17 @@ async function generateVideoFile() {
     return;
   }
 
-  if (!supportsLocalVideoRender()) {
-    state.error = "当前浏览器不支持本地视频录制，请使用最新版 Chrome。";
-    render();
-    return;
-  }
-
   stopPreview(false);
   state.error = "";
   state.renderJob = {
     status: "running",
     phase: "tts",
     progress: 0,
-    message: "正在准备本机语音和视频轨道...",
+    message: "正在准备旁白音频和服务端渲染任务...",
     slideIndex: 0,
     totalSlides: project.slides.length,
+    jobId: "",
+    error: "",
   };
   render();
 
@@ -2279,6 +2557,8 @@ async function generateVideoFile() {
             message: `正在补齐原页快照（${getSnapshotCount(project)}/${project.slides.length}）...`,
             slideIndex: getSnapshotCount(project),
             totalSlides: project.slides.length,
+            jobId: "",
+            error: "",
           };
           render();
 
@@ -2304,6 +2584,14 @@ async function generateVideoFile() {
         slideSnapshots: state.slideSnapshots,
       },
       {
+        onJobCreated(job) {
+          saveActiveRenderJobMeta({
+            jobId: job.jobId,
+            projectId: project.id,
+            fileName: `${project.title}.mp4`,
+            exportMode: project.videoExportMode || "compatible",
+          });
+        },
         onProgress(progress) {
           const now = performance.now();
           state.renderJob = {
@@ -2313,6 +2601,8 @@ async function generateVideoFile() {
             message: progress.message ?? state.renderJob.message,
             slideIndex: progress.slideIndex ?? state.renderJob.slideIndex,
             totalSlides: progress.totalSlides ?? state.renderJob.totalSlides,
+            jobId: progress.jobId ?? state.renderJob.jobId,
+            error: "",
           };
 
           if (
@@ -2330,102 +2620,22 @@ async function generateVideoFile() {
       },
     );
 
-    let savedPath = result.savedPath ?? "";
-    let savedFileName = result.fileName;
-    let sizeBytes = Number(result.sizeBytes || 0);
-    let exportedMimeType = result.mimeType;
-    let exportNotice = "视频已导出为 MP4 文件。";
-
-    if (result.directSaved) {
-      exportNotice =
-        result.exportMode === "fast"
-          ? `视频已按快速模式合成并保存到下载文件夹：${savedFileName}`
-          : `视频已按兼容模式合成并保存到下载文件夹：${savedFileName}`;
-    } else {
-      state.renderJob = {
-        status: "running",
-        phase: "transcode",
-        progress: 0.98,
-        message: "正在转码 MP4...",
-        slideIndex: project.slides.length,
-        totalSlides: project.slides.length,
-      };
-      render();
-
-      let exportedVideo = result;
-
-      try {
-        exportedVideo = await transcodeVideoToMp4(result);
-      } catch (transcodeError) {
-        console.error(transcodeError);
-        exportNotice = "MP4 转码失败，已回退导出 WebM 文件。";
-      }
-
-      exportedMimeType = exportedVideo.mimeType;
-      savedFileName = exportedVideo.fileName;
-      sizeBytes = exportedVideo.blob.size;
-      try {
-        const savedVideo = await saveVideoToDownloads(exportedVideo);
-        savedPath = savedVideo.savedPath ?? "";
-        savedFileName = savedVideo.fileName ?? savedFileName;
-        exportNotice =
-          exportedVideo.mimeType === "video/mp4"
-            ? `视频已保存到下载文件夹：${savedFileName}`
-            : `转码失败，已将 WebM 保存到下载文件夹：${savedFileName}`;
-      } catch (saveError) {
-        console.error(saveError);
-        downloadBlobFile(exportedVideo.fileName, exportedVideo.blob);
-        exportNotice =
-          exportedVideo.mimeType === "video/mp4"
-            ? "保存到下载文件夹失败，已回退为浏览器下载 MP4 文件。"
-            : "保存到下载文件夹失败，已回退为浏览器下载 WebM 文件。";
-      }
-    }
-
-    const videoExportRecord = {
-      exportedAt: new Date().toISOString(),
-      fileName: savedFileName,
-      mimeType: exportedMimeType,
-      sizeBytes,
-      savedPath,
-      exportMode: result.exportMode || project.videoExportMode || "compatible",
-    };
-    state.videoExport = videoExportRecord;
-
-    let librarySaved = false;
-    try {
-      const libraryResult = await saveCurrentProjectToLibrary({
-        silentNotice: true,
-        silentError: true,
-        showBusy: false,
-        videoExport: videoExportRecord,
-        exportedAt: videoExportRecord.exportedAt,
-      });
-      librarySaved = Boolean(libraryResult);
-    } catch (libraryError) {
-      console.error(libraryError);
-    }
-
-    state.renderJob = {
-      status: "idle",
-      phase: "idle",
-      progress: 0,
-      message: "",
-      slideIndex: 0,
-      totalSlides: 0,
-    };
-    render();
-    setNotice(librarySaved ? `${exportNotice}，并已保存到已完成列表。` : exportNotice);
+    clearActiveRenderJobMeta();
+    await finalizeServerVideoExport(result, project, { autoDownload: true });
   } catch (error) {
     console.error(error);
-    state.error = error instanceof Error ? error.message : "视频生成失败，请稍后重试。";
+    clearActiveRenderJobMeta();
+    const errorMessage = error instanceof Error ? error.message : "服务端视频渲染失败，请重试。";
+    state.error = errorMessage;
     state.renderJob = {
-      status: "idle",
-      phase: "idle",
-      progress: 0,
-      message: "",
-      slideIndex: 0,
-      totalSlides: 0,
+      status: "error",
+      phase: "error",
+      progress: state.renderJob.progress || 0,
+      message: errorMessage,
+      slideIndex: state.renderJob.slideIndex || 0,
+      totalSlides: project.slides.length,
+      jobId: state.renderJob.jobId || "",
+      error: errorMessage,
     };
     render();
   }
@@ -2463,10 +2673,57 @@ function getProjectMetrics(project) {
   };
 }
 
+function renderExportFilesCard() {
+  const items = state.exports.items;
+
+  const bodyMarkup = state.exports.loading
+    ? `<p>正在读取服务端历史成品列表...</p>`
+    : state.exports.error
+      ? `<p>${escapeHtml(state.exports.error)}</p>`
+      : items.length === 0
+        ? `<p>成品目录里还没有可下载的视频文件。点击「生成视频」后会自动出现在这里。</p>`
+        : `
+          <div class="library-list">
+            ${items
+              .map((item) => {
+                const modifiedLabel = item.modifiedAt ? new Date(item.modifiedAt).toLocaleString("zh-CN") : "未知时间";
+                const downloadUrl = item.downloadUrl || buildExportDownloadUrl(item.fileName);
+                return `
+                  <article class="library-item">
+                    <div class="library-item-head">
+                      <strong class="export-file-name">${escapeHtml(item.fileName)}</strong>
+                    </div>
+                    <p class="library-item-meta">${escapeHtml(formatFileSize(item.sizeBytes))} · ${escapeHtml(modifiedLabel)}</p>
+                    <div class="library-item-actions">
+                      <a class="mini-button mini-button-accent export-download-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(item.fileName)}">下载 MP4</a>
+                    </div>
+                  </article>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+
+  return `
+    <div class="status-card library-card export-files-card">
+      <div class="panel-head is-tight">
+        <div>
+          <p class="section-label">历史成品视频</p>
+          <strong>直接下载已导出 MP4</strong>
+        </div>
+        <button class="mini-button" type="button" data-action="refresh-exports">刷新</button>
+      </div>
+      <p>所有在服务端合成完成的视频都会保存在成品目录，可随时直接下载或断点续传。</p>
+      ${bodyMarkup}
+    </div>
+  `;
+}
+
 function renderCompletedLibrary(currentProject = getProject()) {
   const supportsLibrary = supportsProjectLibrary();
   const items = state.library.items;
   const currentLibraryId = currentProject?.libraryEntryId || "";
+  const availableExportNames = new Set(state.exports.items.map((item) => item.fileName));
 
   const bodyMarkup = !supportsLibrary
     ? `<p>当前浏览器不支持本地已完成列表。</p>`
@@ -2482,6 +2739,8 @@ function renderCompletedLibrary(currentProject = getProject()) {
                 .map((item) => {
                   const isCurrent = item.id === currentLibraryId;
                   const savedAtLabel = item.savedAt ? new Date(item.savedAt).toLocaleString("zh-CN") : "未知时间";
+                  const canDownloadVideo = Boolean(item.videoFileName) && (availableExportNames.size === 0 || availableExportNames.has(item.videoFileName));
+                  const downloadUrl = item.videoFileName ? buildExportDownloadUrl(item.videoFileName) : "";
                   return `
                     <article class="library-item ${isCurrent ? "is-current" : ""}">
                       <div class="library-item-head">
@@ -2496,6 +2755,11 @@ function renderCompletedLibrary(currentProject = getProject()) {
                       }</p>
                       <div class="library-item-actions">
                         <button class="mini-button" type="button" data-action="open-library-item" data-library-id="${item.id}">打开</button>
+                        ${
+                          canDownloadVideo
+                            ? `<a class="mini-button mini-button-accent export-download-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(item.videoFileName)}">下载 MP4</a>`
+                            : ""
+                        }
                         <button class="mini-button" type="button" data-action="delete-library-item" data-library-id="${item.id}">删除</button>
                       </div>
                     </article>
@@ -2622,6 +2886,7 @@ function renderEmptyState() {
           </article>
         </div>
       </section>
+      ${renderExportFilesCard()}
       ${renderCompletedLibrary(null)}
     </section>
   `;
@@ -2640,7 +2905,7 @@ function renderApp() {
   const previewSnapshot = state.slideSnapshots[getPreviewIndex(project)] ?? null;
   const isPreviewing = state.preview.mode !== "idle";
   const isRenderingVideo = state.renderJob.status === "running";
-  const renderSupported = supportsLocalVideoRender();
+  const isRenderError = state.renderJob.status === "error";
   const snapshotCount = getSnapshotCount(project);
   const activePreviewDuration = isPreviewing ? getPreviewDurationSec(previewSlide) : previewSlide.durationSec;
   const previewStatusLabel =
@@ -2750,34 +3015,54 @@ function renderApp() {
         <div class="playback-track playback-track-compact">
           <div class="playback-fill" style="width:${Math.round((state.renderJob.progress || 0) * 100)}%"></div>
         </div>
+        <p class="render-job-hint">渲染任务已在服务端后台运行，关闭网页后仍会继续完成。</p>
       </div>
     `
-    : `
-      <div class="status-card">
-        <div>
-          <p class="section-label">本地视频导出</p>
-          <strong>${renderSupported ? "可直接导出 1080p MP4 视频（静态课件优化）" : "当前浏览器不支持本地录制"}</strong>
+    : isRenderError
+      ? `
+        <div class="status-card status-card-error">
+          <div>
+            <p class="section-label">视频导出失败</p>
+            <strong>服务端 FFmpeg 合成未完成</strong>
+          </div>
+          <p>${escapeHtml(state.renderJob.error || state.renderJob.message || "视频渲染失败，请检查配置或稍后重试。")}</p>
+          <div class="export-card-actions">
+            <button class="primary-button" type="button" data-action="generate-video">重试生成视频</button>
+          </div>
         </div>
-        <p>${
-          renderSupported
-            ? snapshotCount > 0
-              ? `${activeExportMode.description} 当前为 1080p / 12fps / MP4。`
+      `
+      : `
+        <div class="status-card">
+          <div>
+            <p class="section-label">服务端视频导出</p>
+            <strong>服务端 FFmpeg 异步合成 1080p MP4</strong>
+          </div>
+          <p>${
+            snapshotCount > 0
+              ? `${activeExportMode.description} 当前为 1080p / 12fps / MP4，合成后自动提供浏览器下载。`
               : "请重新导入源文件后生成原页快照。"
-            : "请使用最新版 Chrome 打开此页面。"
-        }</p>
-      </div>
-    `;
+          }</p>
+        </div>
+      `;
 
+  const videoExportDownloadUrl = state.videoExport
+    ? state.videoExport.downloadUrl || buildExportDownloadUrl(state.videoExport.fileName)
+    : "";
   const videoExportMarkup = state.videoExport
     ? `
       <div class="status-card">
         <div>
           <p class="section-label">最近一次视频导出</p>
-          <strong>${escapeHtml(state.videoExport.fileName)}</strong>
+          <strong class="export-file-name">${escapeHtml(state.videoExport.fileName)}</strong>
         </div>
-        <p>${state.videoExport.mimeType} · ${(state.videoExport.sizeBytes / (1024 * 1024)).toFixed(2)} MB${
+        <p>${escapeHtml(state.videoExport.mimeType)} · ${escapeHtml(formatFileSize(state.videoExport.sizeBytes))}${
           state.videoExport.savedPath ? ` · 已保存到 ${escapeHtml(state.videoExport.savedPath)}` : ""
-        } · ${escapeHtml(getVideoExportModeLabel(state.videoExport.exportMode))} · ${new Date(state.videoExport.exportedAt).toLocaleString("zh-CN")}</p>
+        } · ${escapeHtml(getVideoExportModeLabel(state.videoExport.exportMode))}${
+          state.videoExport.mergeStrategy === "reencode-fallback" ? " · 合并回退重编码" : ""
+        } · ${new Date(state.videoExport.exportedAt).toLocaleString("zh-CN")}</p>
+        <div class="export-card-actions">
+          <a class="primary-button export-download-link" href="${escapeHtml(videoExportDownloadUrl)}" download="${escapeHtml(state.videoExport.fileName)}">下载 MP4</a>
+        </div>
       </div>
     `
     : "";
@@ -3013,6 +3298,7 @@ function renderApp() {
         ${renderProgressMarkup}
         ${snapshotStatusMarkup}
         ${videoExportMarkup}
+        ${renderExportFilesCard()}
         ${exportMarkup}
         ${renderCompletedLibrary(project)}
 
@@ -3044,7 +3330,15 @@ function render() {
       <input id="ppt-file-input" class="sr-only" type="file" accept=".pptx" />
       <input id="pdf-file-input" class="sr-only" type="file" accept=".pdf" />
       ${state.notice ? `<div class="banner banner-success">${escapeHtml(state.notice)}</div>` : ""}
-      ${state.error ? `<div class="banner banner-error">${escapeHtml(state.error)}</div>` : ""}
+      ${
+        state.error
+          ? `<div class="banner banner-error"><span>${escapeHtml(state.error)}</span>${
+              state.renderJob.status === "error" && getProject()
+                ? `<button class="mini-button mini-button-accent" type="button" data-action="generate-video">重试生成视频</button>`
+                : ""
+            }</div>`
+          : ""
+      }
       ${state.busy ? `<div class="banner banner-info">${escapeHtml(state.busyMessage || "正在导入源文件并生成视频草稿，请稍候...")}</div>` : ""}
       ${renderApp()}
       ${
@@ -3052,7 +3346,7 @@ function render() {
           ? `
             <div class="render-overlay">
               <div class="render-overlay-card">
-                <p class="section-label">本地视频渲染中</p>
+                <p class="section-label">服务端视频渲染中</p>
                 <strong>${escapeHtml(state.renderJob.message || "正在处理...")}</strong>
                 <p>${state.renderJob.slideIndex > 0 ? `第 ${state.renderJob.slideIndex}/${state.renderJob.totalSlides} 页` : "准备资源中"} · ${Math.round(
                   (state.renderJob.progress || 0) * 100,
@@ -3060,6 +3354,7 @@ function render() {
                 <div class="playback-track playback-track-compact">
                   <div class="playback-fill" style="width:${Math.round((state.renderJob.progress || 0) * 100)}%"></div>
                 </div>
+                <p>任务在服务端异步执行，即使关闭页面也会继续完成。</p>
               </div>
             </div>
           `
@@ -3187,6 +3482,9 @@ APP.addEventListener("click", (event) => {
       break;
     case "delete-library-item":
       void removeCompletedProjectEntry(target.getAttribute("data-library-id") || "");
+      break;
+    case "refresh-exports":
+      void refreshExportFiles();
       break;
     default:
       break;
@@ -3323,4 +3621,6 @@ void refreshCompletedLibrary().then(async () => {
   await hydrateCurrentProjectSnapshotsFromDraftAssets();
   await hydrateCurrentProjectSnapshotsFromLibrary();
 });
+void refreshExportFiles();
 void loadRenderEngineStatus();
+void resumePendingServerRenderJob();

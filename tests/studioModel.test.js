@@ -131,7 +131,34 @@ test("caption timeline and caption lookup follow elapsed time", () => {
   assert.equal(getCaptionTextAtTime("第一句。第二句。第三句。", 9, 8.5), "第三句。");
 });
 
-test("generateNarration produces a polished training-style script", () => {
+test("generateNarration produces a polished training-style script without industry hardcoding", () => {
+  const coverNarration = generateNarration(
+    {
+      id: "slide-1",
+      index: 1,
+      title: "示例课程与学习资料整理",
+      bodyPoints: [],
+      sceneLabel: "方案介绍",
+    },
+    "示例课程与学习资料整理",
+    { voiceId: "ranran" },
+  );
+  assert.match(coverNarration, /把《示例课程与学习资料整理》的重点内容做一次简要解读/);
+  assert.doesNotMatch(coverNarration, /施工现场/);
+
+  const goalNarration = generateNarration(
+    {
+      id: "slide-2",
+      index: 2,
+      title: "核心目标",
+      bodyPoints: ["提升交付效率"],
+      sceneLabel: "目标拆解",
+    },
+    "示例课程与学习资料整理",
+    { voiceId: "ranran" },
+  );
+  assert.doesNotMatch(goalNarration, /现场管理/);
+
   const narration = generateNarration(
     {
       id: "slide-3",
@@ -145,9 +172,10 @@ test("generateNarration produces a polished training-style script", () => {
   );
 
   assert.doesNotMatch(narration, /学习资料规范/);
+  assert.doesNotMatch(narration, /现场做法|现场执行/);
   assert.match(narration, /统一执行标准/);
   assert.match(narration, /第一，区分纸质与电子资料/);
-  assert.match(narration, /现场执行时/);
+  assert.match(narration, /实际执行时/);
 });
 
 test("manual narration save flow tracks edited and approved states", () => {

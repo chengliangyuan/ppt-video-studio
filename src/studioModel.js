@@ -62,12 +62,12 @@ export const VIDEO_EXPORT_MODES = [
   {
     id: "compatible",
     name: "兼容导出（Windows 7 稳定）",
-    description: "最终整片重编码，速度较慢，但播放兼容性最好。",
+    description: "分段统一编码参数后无损快速合并（兼容播放），仅合并异常时自动回退重编码。",
   },
   {
     id: "fast",
     name: "快速导出（微调优先）",
-    description: "最终合并不二次编码，速度更快；旧播放器兼容性需实测。",
+    description: "分段编码后默认无损拼接并开启 faststart，兼顾导出速度与常规播放。",
   },
 ];
 
@@ -274,22 +274,22 @@ function isTitleEchoText(value, title) {
 
 function buildNarrationIntro(slide, projectTitle, voiceId, focus) {
   if (focus === "cover") {
-    return `各位同事，大家好。下面结合《${projectTitle}》，把施工现场规范化管理的重点内容做一次简要解读。`;
+    return `各位同事，大家好。下面把《${projectTitle}》的重点内容做一次简要解读。`;
   }
 
   if (focus === "goal") {
-    return "先来看这一页的目标和方向。这一页主要说明我们为什么做，以及最终要把现场管理落实到什么程度。";
+    return "先来看这一页的目标和方向。这一页主要说明我们为什么做，以及最终要把工作落实到什么程度。";
   }
 
   if (focus === "standard") {
-    return "接下来聚焦这一页的执行标准和落地要求。这一页重点统一执行标准，确保现场做法、检查口径和视觉识别保持一致。";
+    return "接下来聚焦这一页的执行标准和落地要求。这一页重点统一执行标准，确保实际操作、检查口径和规范呈现保持一致。";
   }
 
   if (focus === "risk") {
     return "再看这一页的风险提醒。这里主要提醒大家哪些做法容易出问题，哪些要求必须严格遵守。";
   }
 
-  return `${voiceLead(voiceId)}本页需要现场落实的关键信息。这一页我们把需要执行的内容快速梳理一下。`;
+  return `${voiceLead(voiceId)}本页需要重点落实的关键信息。这一页我们把需要执行的内容快速梳理一下。`;
 }
 
 function buildNarrationBody(points, focus, concise) {
@@ -323,14 +323,14 @@ function buildNarrationClosing(focus, pointCount, concise) {
 
   if (focus === "standard") {
     return concise
-      ? "现场执行时按这些标准逐项对照即可。"
-      : "现场执行时，建议大家按这些标准逐项对照，避免出现理解不一、做法不一的情况。";
+      ? "实际执行时按这些标准逐项对照即可。"
+      : "实际执行时，建议大家按这些标准逐项对照，避免出现理解不一、做法不一的情况。";
   }
 
   if (focus === "risk") {
     return concise
-      ? "这些地方一旦出错，会直接影响现场规范性。"
-      : "这些地方一旦做错，不仅影响现场规范性，也容易在检查时被直接指出。";
+      ? "这些地方一旦出错，会直接影响执行规范性。"
+      : "这些地方一旦做错，不仅影响执行规范性，也容易在检查时被直接指出。";
   }
 
   if (pointCount <= 1) {

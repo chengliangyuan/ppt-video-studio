@@ -25,6 +25,24 @@ import { resolveFontAssetStatus } from "./fontAssets.mjs";
 import { resolvePresentationRenderEngineStatus } from "./renderEngine.mjs";
 import { createAiSettingsStore } from "./aiSettings.mjs";
 import { isLocalRequest, resolvePublicFile } from "./httpSecurity.mjs";
+import {
+  buildAttachmentContentDisposition,
+  extractExportFileNameFromUrl,
+  listExportFiles,
+  resolveExportFile,
+} from "./exportsStore.mjs";
+import {
+  FAST_RENDER_SEGMENT_SLIDE_COUNT,
+  VIDEO_EXPORT_FRAME_RATE,
+  buildFastConcatMp4OutputArgs,
+  buildSegmentFilterComplex,
+  buildSegmentOutputArgs,
+  buildWindowsCompatibleMp4OutputArgs,
+  createRenderJobManager,
+  normalizeVideoExportMode,
+  resolveFastRenderSegmentConcurrency,
+  runFfmpegWithProgress,
+} from "./renderPipeline.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,19 +52,14 @@ const generatedNativePreviewDir = path.join(projectRoot, "generated", "native-pr
 const tempAudioDir = path.join(projectRoot, ".tmp-audio-cache");
 const tempVideoDir = path.join(projectRoot, ".tmp-video-cache");
 const localEnvPath = path.join(projectRoot, ".env.local");
-const downloadsDir = path.join(homedir(), "Downloads");
+const downloadsDir = process.env.PPT_VIDEO_STUDIO_EXPORTS_DIR || path.join(homedir(), "Downloads");
 const port = Number(process.env.PORT || 5173);
 const aiSettings = createAiSettingsStore();
 const nativePreviewJobs = new Map();
 const ttsJobs = new Map();
+const renderJobs = createRenderJobManager();
 const TTS_JOB_CONCURRENCY = 2;
-const VIDEO_EXPORT_FRAME_RATE = 12;
-const FAST_RENDER_SEGMENT_SLIDE_COUNT = 12;
-const FAST_RENDER_SEGMENT_CONCURRENCY = 3;
-const MP4_AUDIO_BITRATE = "128k";
-const MP4_AUDIO_SAMPLE_RATE = "44100";
-const MP4_H264_LEVEL = "4.0";
-const VIDEO_EXPORT_MODES = new Set(["compatible", "fast"]);
+const FAST_RENDER_SEGMENT_CONCURRENCY = resolveFastRenderSegmentConcurrency();
 
 const mimeTypes = {
   ".css": "text/css; charset=utf-8",
@@ -553,130 +566,10 @@ function buildSegmentSrt(segmentSlides) {
   return buildSlideSrt(mergedSegments);
 }
 
-function buildSegmentFilterComplex({
-  audioInputCount,
-  captionStyleId,
-  srtPath,
-}) {
-  const videoFilters = [
-    `fps=${VIDEO_EXPORT_FRAME_RATE}`,
-    "scale=1920:1080:force_original_aspect_ratio=decrease",
-    "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0f1616",
-  ];
-
-  if (srtPath) {
-    videoFilters.push(
-      `subtitles='${escapeFilterPath(srtPath)}':force_style='${resolveSubtitleForceStyle(captionStyleId)}'`,
-    );
-  }
-
-  const audioFilter =
-    audioInputCount === 1
-      ? "[1:a]anull[a]"
-      : `${Array.from({ length: audioInputCount }, (_, index) => `[${index + 1}:a]`).join("")}concat=n=${audioInputCount}:v=0:a=1[a]`;
-
-  return [`[0:v]${videoFilters.join(",")}[v]`, audioFilter].join(";");
-}
-
-function buildCompatibleH264Args() {
-  return [
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-profile:v",
-    "baseline",
-    "-level",
-    MP4_H264_LEVEL,
-    "-tune",
-    "stillimage",
-    "-crf",
-    "22",
-    "-pix_fmt",
-    "yuv420p",
-    "-bf",
-    "0",
-    "-refs",
-    "1",
-    "-x264-params",
-    `keyint=${VIDEO_EXPORT_FRAME_RATE * 2}:min-keyint=1:scenecut=0`,
-    "-r",
-    String(VIDEO_EXPORT_FRAME_RATE),
-  ];
-}
-
-function buildCompatibleAacArgs() {
-  return [
-    "-c:a",
-    "aac",
-    "-b:a",
-    MP4_AUDIO_BITRATE,
-    "-ar",
-    MP4_AUDIO_SAMPLE_RATE,
-    "-ac",
-    "2",
-  ];
-}
-
-function buildWindowsCompatibleMp4OutputArgs(outputPath) {
-  return [
-    "-max_muxing_queue_size",
-    "1024",
-    ...buildCompatibleH264Args(),
-    ...buildCompatibleAacArgs(),
-    "-movflags",
-    "+faststart",
-    "-avoid_negative_ts",
-    "make_zero",
-    "-video_track_timescale",
-    "90000",
-    outputPath,
-  ];
-}
-
-function normalizeVideoExportMode(value) {
-  const mode = String(value || "compatible").trim();
-  return VIDEO_EXPORT_MODES.has(mode) ? mode : "compatible";
-}
-
-function buildFastConcatMp4OutputArgs(outputPath) {
-  return [
-    "-c",
-    "copy",
-    "-movflags",
-    "+faststart",
-    "-avoid_negative_ts",
-    "make_zero",
-    outputPath,
-  ];
-}
-
-function escapeFilterPath(targetPath) {
-  return String(targetPath)
-    .replace(/\\/g, "/")
-    .replace(/:/g, "\\:")
-    .replace(/'/g, "\\'")
-    .replace(/,/g, "\\,")
-    .replace(/\[/g, "\\[")
-    .replace(/\]/g, "\\]");
-}
-
 const FFMPEG_EXEC_OPTIONS = { maxBuffer: 16 * 1024 * 1024 };
 
-function resolveSubtitleForceStyle(captionStyleId) {
-  const fontName = process.platform === "linux" ? "Noto Sans CJK SC" : "Noto Sans SC";
-  if (captionStyleId === "contrast-bold") {
-    return `Alignment=2,MarginV=26,FontName=${fontName},FontSize=17,BorderStyle=3,Outline=2,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H00101812,BackColour=&H80101812,Bold=1`;
-  }
-
-  if (captionStyleId === "glass-box") {
-    return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00122122,OutlineColour=&H00FFFFFF,BackColour=&H66FFFFFF`;
-  }
-
-  return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H0011211F,BackColour=&H8011211F`;
-}
-
-async function renderFastVideo(payload) {
+async function renderFastVideo(payload, options = {}) {
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
   if (!ffmpegPath) {
     throw new Error("当前环境没有可用的 FFmpeg 渲染器。");
   }
@@ -707,7 +600,7 @@ async function renderFastVideo(payload) {
     .digest("hex")
     .slice(0, 20);
 
-  const renderDir = path.join(tempVideoDir, "server-render-jobs", renderKey);
+  const renderDir = path.join(tempVideoDir, "server-render-jobs", `${renderKey}-${randomUUID().slice(0, 8)}`);
   const segmentsDir = path.join(renderDir, "segments");
   const subtitlesDir = path.join(renderDir, "subtitles");
   const manifestsDir = path.join(renderDir, "manifests");
@@ -718,6 +611,12 @@ async function renderFastVideo(payload) {
 
   let mergedPath = "";
   try {
+    onProgress?.({
+      phase: "preparing",
+      progress: 2,
+      message: "正在校验页面快照与旁白音频...",
+    });
+
     const preparedSlides = [];
 
     for (const slide of slides) {
@@ -743,6 +642,36 @@ async function renderFastVideo(payload) {
     }
 
     const slideBatches = splitIntoBatches(preparedSlides, FAST_RENDER_SEGMENT_SLIDE_COUNT);
+    const batchDurations = slideBatches.map((batch) =>
+      Math.max(
+        0.2,
+        batch.reduce((sum, slide) => sum + slide.durationSec, 0),
+      ),
+    );
+    const totalDurationSec = Math.max(
+      0.2,
+      batchDurations.reduce((sum, duration) => sum + duration, 0),
+    );
+    const batchProgress = new Array(slideBatches.length).fill(0);
+    let completedBatches = 0;
+
+    const reportSegmentProgress = () => {
+      const weighted =
+        batchDurations.reduce((sum, duration, index) => sum + duration * batchProgress[index], 0) / totalDurationSec;
+      const overallProgress = 5 + weighted * 83;
+      onProgress?.({
+        phase: "segments",
+        progress: overallProgress,
+        message: `正在分段合成视频（已完成 ${completedBatches}/${slideBatches.length} 段）...`,
+      });
+    };
+
+    onProgress?.({
+      phase: "segments",
+      progress: 5,
+      message: `正在分段合成视频（0/${slideBatches.length} 段，并发 ${FAST_RENDER_SEGMENT_CONCURRENCY}）...`,
+    });
+
     const renderedSegments = await mapWithConcurrency(
       slideBatches,
       FAST_RENDER_SEGMENT_CONCURRENCY,
@@ -786,13 +715,23 @@ async function renderFastVideo(payload) {
           "[v]",
           "-map",
           "[a]",
-          ...buildCompatibleH264Args(),
-          ...buildCompatibleAacArgs(),
-          "-shortest",
-          segmentPath,
+          ...buildSegmentOutputArgs(segmentPath),
         );
 
-        await execFileAsync(ffmpegPath, ffmpegArgs, FFMPEG_EXEC_OPTIONS);
+        const expectedBatchDuration = batchDurations[batchIndex];
+        await runFfmpegWithProgress(ffmpegPath, ffmpegArgs, {
+          onTimeSec(outTimeSec) {
+            const ratio = Math.max(0, Math.min(0.99, outTimeSec / expectedBatchDuration));
+            if (ratio > batchProgress[batchIndex]) {
+              batchProgress[batchIndex] = ratio;
+              reportSegmentProgress();
+            }
+          },
+        });
+
+        batchProgress[batchIndex] = 1;
+        completedBatches += 1;
+        reportSegmentProgress();
         return segmentPath;
       },
     );
@@ -818,27 +757,76 @@ async function renderFastVideo(payload) {
       concatListPath,
     ];
 
-    if (exportMode === "fast") {
-      await execFileAsync(ffmpegPath, [
-        ...baseConcatArgs,
-        ...buildFastConcatMp4OutputArgs(mergedPath),
-      ], FFMPEG_EXEC_OPTIONS);
-    } else {
-      await execFileAsync(ffmpegPath, [
-        ...baseConcatArgs,
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-vf",
-        `fps=${VIDEO_EXPORT_FRAME_RATE},setpts=PTS-STARTPTS,format=yuv420p`,
-        "-af",
-        "aresample=async=1:first_pts=0",
-        "-vsync",
-        "cfr",
-        ...buildWindowsCompatibleMp4OutputArgs(mergedPath),
-      ], FFMPEG_EXEC_OPTIONS);
+    onProgress?.({
+      phase: "merging",
+      progress: 89,
+      message: "正在无损合并分段视频（-c copy +faststart）...",
+    });
+
+    let mergeStrategy = "copy";
+    let mergeFallbackReason = "";
+
+    try {
+      await runFfmpegWithProgress(
+        ffmpegPath,
+        [...baseConcatArgs, ...buildFastConcatMp4OutputArgs(mergedPath)],
+        {
+          onTimeSec(outTimeSec) {
+            const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
+            onProgress?.({
+              phase: "merging",
+              progress: 89 + ratio * 8,
+              message: "正在无损合并分段视频（-c copy +faststart）...",
+            });
+          },
+        },
+      );
+    } catch (copyError) {
+      mergeStrategy = "reencode-fallback";
+      mergeFallbackReason = copyError instanceof Error ? copyError.message : String(copyError || "copy 合并失败");
+      console.warn(`[renderFastVideo] -c copy 合并失败，自动回退一次重编码合并：${mergeFallbackReason}`);
+      await fs.unlink(mergedPath).catch(() => undefined);
+
+      onProgress?.({
+        phase: "merging",
+        progress: 90,
+        message: "无损合并失败，正在自动回退一次重编码合并...",
+      });
+
+      await runFfmpegWithProgress(
+        ffmpegPath,
+        [
+          ...baseConcatArgs,
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0",
+          "-vf",
+          `fps=${VIDEO_EXPORT_FRAME_RATE},setpts=PTS-STARTPTS,format=yuv420p`,
+          "-af",
+          "aresample=async=1:first_pts=0",
+          "-vsync",
+          "cfr",
+          ...buildWindowsCompatibleMp4OutputArgs(mergedPath),
+        ],
+        {
+          onTimeSec(outTimeSec) {
+            const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
+            onProgress?.({
+              phase: "merging",
+              progress: 90 + ratio * 7,
+              message: "无损合并失败，正在自动回退一次重编码合并...",
+            });
+          },
+        },
+      );
     }
+
+    onProgress?.({
+      phase: "saving",
+      progress: 98,
+      message: "正在写入成品 MP4 文件...",
+    });
 
     const saveResult = await moveFileToDownloads(
       mergedPath,
@@ -848,6 +836,9 @@ async function renderFastVideo(payload) {
       ...saveResult,
       mimeType: "video/mp4",
       exportMode,
+      mergeStrategy,
+      mergeFallbackReason,
+      downloadUrl: `/api/exports/${encodeURIComponent(saveResult.fileName)}`,
     };
   } finally {
     if (mergedPath) {
@@ -1042,19 +1033,16 @@ function trackTtsJob(jobId, runner) {
   return jobRecord;
 }
 
-async function serveStatic(requestPath, response, options = {}) {
-  const targetPath = await resolvePublicFile(projectRoot, requestPath);
-  if (!targetPath) {
-    sendText(response, 404, "Not found");
-    return;
-  }
-
+async function streamFileWithRange(targetPath, response, options = {}) {
   const stats = await fs.stat(targetPath);
-  const extension = path.extname(targetPath);
+  const extension = path.extname(targetPath).toLowerCase();
   const headers = {
-    "Content-Type": mimeTypes[extension] ?? "application/octet-stream",
+    "Content-Type": options.contentType ?? mimeTypes[extension] ?? "application/octet-stream",
     "Accept-Ranges": "bytes",
-    "Cache-Control": extension === ".m4a" || extension === ".wav" ? "public, max-age=31536000, immutable" : "no-store",
+    "Cache-Control":
+      options.cacheControl ??
+      (extension === ".m4a" || extension === ".wav" ? "public, max-age=31536000, immutable" : "no-store"),
+    ...(options.extraHeaders || {}),
   };
   const rangeHeader = String(options.rangeHeader || "");
   const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/u);
@@ -1113,6 +1101,16 @@ async function serveStatic(requestPath, response, options = {}) {
   const stream = createReadStream(targetPath, range ? { start, end } : undefined);
   stream.on("error", (error) => response.destroy(error));
   stream.pipe(response);
+}
+
+async function serveStatic(requestPath, response, options = {}) {
+  const targetPath = await resolvePublicFile(projectRoot, requestPath);
+  if (!targetPath) {
+    sendText(response, 404, "Not found");
+    return;
+  }
+
+  await streamFileWithRange(targetPath, response, options);
 }
 
 const server = createServer(async (request, response) => {
@@ -1483,9 +1481,76 @@ const server = createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && request.url === "/api/render/video-fast") {
+      if (!ffmpegPath) {
+        sendJson(response, 503, { error: "当前环境没有可用的 FFmpeg 渲染器。" });
+        return;
+      }
+
       const payload = await readJsonBody(request);
-      const result = await renderFastVideo(payload);
-      sendJson(response, 200, result);
+      const slides = Array.isArray(payload?.slides) ? payload.slides : [];
+      if (slides.length === 0) {
+        sendJson(response, 400, { error: "没有可用于合成视频的页面资源。" });
+        return;
+      }
+
+      const job = renderJobs.submit((onProgress) => renderFastVideo(payload, { onProgress }));
+      sendJson(response, 202, {
+        ok: true,
+        jobId: job.jobId,
+        status: job.status,
+        progress: job.progress,
+        phase: job.phase,
+        message: job.message,
+      });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.startsWith("/api/render/jobs/")) {
+      const rawPath = request.url.split("?")[0];
+      const rawJobId = rawPath.slice("/api/render/jobs/".length);
+      if (!rawJobId || !/^[a-zA-Z0-9_-]{1,80}$/u.test(rawJobId)) {
+        sendJson(response, 400, { error: "视频渲染任务 ID 无效。" });
+        return;
+      }
+
+      const job = renderJobs.get(rawJobId);
+      if (!job) {
+        sendJson(response, 404, { error: "没有找到对应的视频渲染任务。" });
+        return;
+      }
+
+      sendJson(response, 200, job);
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?")[0] === "/api/exports") {
+      const files = await listExportFiles(downloadsDir);
+      sendJson(response, 200, { files });
+      return;
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && request.url.split("?")[0].startsWith("/api/exports/")) {
+      const fileName = extractExportFileNameFromUrl(request.url);
+      if (!fileName) {
+        sendJson(response, 400, { error: "请求的视频文件名无效。" });
+        return;
+      }
+
+      const fileInfo = await resolveExportFile(downloadsDir, fileName);
+      if (!fileInfo) {
+        sendJson(response, 404, { error: "没有找到对应的成品视频文件。" });
+        return;
+      }
+
+      await streamFileWithRange(fileInfo.targetPath, response, {
+        headOnly: request.method === "HEAD",
+        rangeHeader: request.headers.range,
+        contentType: fileInfo.mimeType,
+        cacheControl: "no-store",
+        extraHeaders: {
+          "Content-Disposition": buildAttachmentContentDisposition(fileInfo.fileName),
+        },
+      });
       return;
     }
 

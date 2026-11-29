@@ -9,6 +9,8 @@ const FRAME_INTERVAL_MS = Math.round(1000 / FRAME_RATE);
 const VIDEO_BITS_PER_SECOND = 4_000_000;
 const AUDIO_BITS_PER_SECOND = 128_000;
 const SERVER_RENDER_UPLOAD_CONCURRENCY = 4;
+const SERVER_RENDER_POLL_INTERVAL_MS = 1000;
+const SERVER_RENDER_MAX_TRANSIENT_ERRORS = 3;
 
 export const VIDEO_EXPORT_SIZE = {
   width: FRAME_WIDTH,
@@ -16,8 +18,23 @@ export const VIDEO_EXPORT_SIZE = {
   frameRate: FRAME_RATE,
 };
 
+export function buildExportDownloadUrl(fileName) {
+  return `/api/exports/${encodeURIComponent(String(fileName || ""))}`;
+}
+
+export async function listServerExports() {
+  const response = await fetch("/api/exports", {
+    cache: "no-store",
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload.error ?? "成品视频列表读取失败。");
+  }
+  return Array.isArray(payload.files) ? payload.files : [];
+}
+
 function isAcceptedJobResponse(response, payload) {
-  return response.status === 202 && Boolean(payload?.jobId || payload?.status === "running");
+  return response.status === 202 && Boolean(payload?.jobId || payload?.status === "running" || payload?.status === "queued");
 }
 
 function chooseMimeType() {
@@ -54,7 +71,7 @@ function waitForAnimationFrame() {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function mapWithConcurrency(items, concurrency, worker) {
@@ -356,18 +373,134 @@ async function uploadServerRenderSnapshot(projectId, snapshotIndex, snapshot) {
   return payload;
 }
 
+function normalizeServerRenderResult(rawResult, options = {}) {
+  const fileName = rawResult?.fileName || options.defaultFileName || "video.mp4";
+  return {
+    directSaved: true,
+    jobId: options.jobId || rawResult?.jobId || "",
+    mimeType: rawResult?.mimeType || "video/mp4",
+    fileName,
+    savedPath: rawResult?.savedPath || "",
+    sizeBytes: Number(rawResult?.sizeBytes || 0),
+    exportMode: rawResult?.exportMode || options.defaultExportMode || "compatible",
+    mergeStrategy: rawResult?.mergeStrategy || "copy",
+    mergeFallbackReason: rawResult?.mergeFallbackReason || "",
+    downloadUrl: rawResult?.downloadUrl || buildExportDownloadUrl(fileName),
+  };
+}
+
+export async function pollServerRenderJob(jobId, options = {}) {
+  const [rangeStart, rangeEnd] = Array.isArray(options.progressRange) ? options.progressRange : [0, 1];
+  const pollIntervalMs = Number(options.pollIntervalMs || SERVER_RENDER_POLL_INTERVAL_MS);
+  const maxTransientErrors = Number(options.maxTransientErrors || SERVER_RENDER_MAX_TRANSIENT_ERRORS);
+  let transientErrors = 0;
+
+  while (true) {
+    let response;
+    try {
+      response = await fetch(`/api/render/jobs/${encodeURIComponent(jobId)}`, {
+        cache: "no-store",
+      });
+    } catch (networkError) {
+      transientErrors += 1;
+      if (transientErrors > maxTransientErrors) {
+        throw new Error(
+          networkError instanceof Error
+            ? `查询视频渲染进度失败：${networkError.message}`
+            : "查询视频渲染进度失败，请检查网络连接后重试。",
+        );
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      if ([502, 503, 504].includes(response.status) && transientErrors < maxTransientErrors) {
+        transientErrors += 1;
+        await sleep(pollIntervalMs);
+        continue;
+      }
+      throw new Error(payload.error ?? `查询视频渲染任务失败 (${response.status})。`);
+    }
+
+    transientErrors = 0;
+    const jobStatus = String(payload.status || "");
+    const rawProgress = clamp(Number(payload.progress || 0), 0, 100);
+    const mappedProgress = rangeStart + (rawProgress / 100) * (rangeEnd - rangeStart);
+
+    if (jobStatus === "queued" || jobStatus === "running") {
+      options.onProgress?.({
+        phase: payload.phase || "rendering",
+        status: jobStatus,
+        jobId,
+        serverProgress: rawProgress,
+        progress: mappedProgress,
+        message:
+          payload.message ||
+          (jobStatus === "queued"
+            ? "视频渲染任务已排队，等待服务端开始..."
+            : `服务端正在合成视频（${Math.round(rawProgress)}%）...`),
+        slideIndex: options.totalSlides || 0,
+        totalSlides: options.totalSlides || 0,
+      });
+
+      await sleep(pollIntervalMs);
+      continue;
+    }
+
+    if (jobStatus === "done") {
+      options.onProgress?.({
+        phase: "done",
+        status: "done",
+        jobId,
+        serverProgress: 100,
+        progress: 1,
+        message: "视频合成完成，正在准备下载...",
+        slideIndex: options.totalSlides || 0,
+        totalSlides: options.totalSlides || 0,
+      });
+
+      return normalizeServerRenderResult(payload.result || payload, {
+        jobId,
+        defaultFileName: options.defaultFileName,
+        defaultExportMode: options.defaultExportMode,
+      });
+    }
+
+    if (jobStatus === "error") {
+      throw new Error(payload.error || payload.message || "服务端视频渲染失败。");
+    }
+
+    throw new Error(`服务端返回了未知的渲染任务状态：${jobStatus || "unknown"}`);
+  }
+}
+
 async function renderProjectToVideoFast(project, options = {}) {
+  const totalSlides = project.slides.length;
+  const defaultFileName = replaceVideoExtension(safeVideoName(project.title), "mp4");
+  const defaultExportMode = project.videoExportMode || "compatible";
+
   options.onProgress?.({
     phase: "tts",
     progress: 0,
     message: "正在生成旁白音频...",
     slideIndex: 0,
-    totalSlides: project.slides.length,
+    totalSlides,
   });
 
-  const speechAssets = await requestSpeechAssets(project, options.onProgress);
+  const speechAssets = await requestSpeechAssets(project, (ttsProgress) => {
+    const ratio = clamp(Number(ttsProgress?.progress || 0), 0, 1);
+    options.onProgress?.({
+      ...ttsProgress,
+      phase: "tts",
+      progress: ratio * 0.25,
+    });
+  });
   const assetMap = new Map(speechAssets.map((asset) => [asset.slideId, asset]));
 
+  let uploadedCount = 0;
   const slidePayloads = await mapWithConcurrency(project.slides, SERVER_RENDER_UPLOAD_CONCURRENCY, async (slide, index) => {
     const asset = assetMap.get(slide.id);
     if (!asset) {
@@ -379,18 +512,19 @@ async function renderProjectToVideoFast(project, options = {}) {
       throw new Error(`没有找到第 ${index + 1} 页对应的原画面快照。`);
     }
 
-    options.onProgress?.({
-      phase: "preload",
-      progress: index / Math.max(project.slides.length, 1),
-      message: `正在上传第 ${index + 1}/${project.slides.length} 页画面资源...`,
-      slideIndex: index + 1,
-      totalSlides: project.slides.length,
-    });
-
     const [durationSec] = await Promise.all([
       loadAudioDurationSec(asset),
       uploadServerRenderSnapshot(project.id, index, snapshot),
     ]);
+
+    uploadedCount += 1;
+    options.onProgress?.({
+      phase: "preload",
+      progress: 0.25 + (uploadedCount / Math.max(totalSlides, 1)) * 0.15,
+      message: `正在上传页面画面资源（${uploadedCount}/${totalSlides}）...`,
+      slideIndex: uploadedCount,
+      totalSlides,
+    });
 
     return {
       index,
@@ -403,10 +537,10 @@ async function renderProjectToVideoFast(project, options = {}) {
 
   options.onProgress?.({
     phase: "rendering",
-    progress: 0.92,
-    message: "正在使用 FFmpeg 快速合成视频...",
-    slideIndex: project.slides.length,
-    totalSlides: project.slides.length,
+    progress: 0.4,
+    message: "正在向服务端提交 FFmpeg 异步渲染任务...",
+    slideIndex: totalSlides,
+    totalSlides,
   });
 
   const response = await fetch("/api/render/video-fast", {
@@ -417,7 +551,7 @@ async function renderProjectToVideoFast(project, options = {}) {
     body: JSON.stringify({
       projectId: project.id,
       title: project.title,
-      fileName: replaceVideoExtension(safeVideoName(project.title), "mp4"),
+      fileName: defaultFileName,
       exportMode: project.videoExportMode || "compatible",
       subtitleEnabled: project.subtitleEnabled,
       captionStyleId: project.captionStyleId,
@@ -427,17 +561,40 @@ async function renderProjectToVideoFast(project, options = {}) {
 
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(payload.error ?? "FFmpeg 快速合成失败。");
+    throw new Error(payload.error ?? "FFmpeg 渲染任务提交失败。");
   }
 
-  return {
-    directSaved: true,
-    mimeType: payload.mimeType || "video/mp4",
-    fileName: payload.fileName || replaceVideoExtension(safeVideoName(project.title), "mp4"),
-    savedPath: payload.savedPath || "",
-    sizeBytes: Number(payload.sizeBytes || 0),
-    exportMode: payload.exportMode || project.videoExportMode || "compatible",
-  };
+  if (isAcceptedJobResponse(response, payload) && payload.jobId) {
+    options.onJobCreated?.(payload);
+    options.onProgress?.({
+      phase: payload.phase || "queued",
+      status: payload.status || "queued",
+      jobId: payload.jobId,
+      serverProgress: Number(payload.progress || 0),
+      progress: 0.4,
+      message: payload.message || "视频渲染任务已提交，等待服务端开始合成...",
+      slideIndex: totalSlides,
+      totalSlides,
+    });
+
+    return pollServerRenderJob(payload.jobId, {
+      onProgress: options.onProgress,
+      totalSlides,
+      defaultFileName,
+      defaultExportMode,
+      progressRange: [0.4, 1],
+      pollIntervalMs: options.pollIntervalMs,
+    });
+  }
+
+  if (response.ok && payload.fileName) {
+    return normalizeServerRenderResult(payload, {
+      defaultFileName,
+      defaultExportMode,
+    });
+  }
+
+  throw new Error(payload.error ?? "服务端未返回有效的视频渲染任务 ID。");
 }
 
 async function renderSlideSegment({
@@ -498,12 +655,10 @@ export function supportsLocalVideoRender() {
 }
 
 export async function renderProjectToVideo(project, options = {}) {
-  try {
-    return await renderProjectToVideoFast(project, options);
-  } catch (error) {
-    console.warn("Fast FFmpeg render unavailable, falling back to local recorder", error);
-  }
+  return renderProjectToVideoFast(project, options);
+}
 
+export async function renderProjectToVideoLocal(project, options = {}) {
   if (!supportsLocalVideoRender()) {
     throw new Error("当前浏览器不支持本地视频录制，请使用最新版 Chrome。");
   }

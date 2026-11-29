@@ -68,9 +68,9 @@ test("buildNarrationRefinePrompt includes project and slide context", () => {
   assert.equal(prompt.userPrompt.split("学习资料规范").length - 1, 1);
 });
 
-test("getAiConfig defaults DeepSeek to V4.1 Flash and Qwen TTS to the steadier flash model", () => {
+test("getAiConfig defaults DeepSeek to deepseek-chat and Qwen TTS to the steadier flash model", () => {
   const config = getAiConfig({});
-  assert.equal(config.deepseekModel, "deepseek-flash");
+  assert.equal(config.deepseekModel, "deepseek-chat");
   assert.equal(config.deepseekThinking, "disabled");
   assert.equal(config.qwenTtsModel, "qwen3-tts-flash");
 });

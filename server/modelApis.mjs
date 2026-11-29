@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 
-const DEFAULT_DEEPSEEK_MODEL = "deepseek-flash";
+const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
 const DEFAULT_DEEPSEEK_THINKING = "disabled";
 const DEFAULT_DEEPSEEK_REASONING_EFFORT = "high";
 const DEFAULT_QWEN_TEXT_MODEL = "qwen-plus";

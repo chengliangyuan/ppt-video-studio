@@ -95,6 +95,8 @@ button {
 .banner-error {
   background: rgba(243, 111, 69, 0.12);
   border-color: rgba(243, 111, 69, 0.24);
+  justify-content: space-between;
+  flex-wrap: wrap;
 }
 
 .banner-info {
@@ -950,6 +952,33 @@ button {
 .status-card-render strong {
   display: block;
   margin-bottom: 4px;
+}
+
+.status-card-error {
+  border-color: rgba(243, 111, 69, 0.34);
+  background: linear-gradient(180deg, rgba(255, 246, 243, 0.9), rgba(250, 236, 231, 0.78));
+}
+
+.export-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.export-download-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
+.export-file-name {
+  word-break: break-all;
+}
+
+.render-job-hint {
+  font-size: 0.82rem;
 }
 
 .render-overlay {
