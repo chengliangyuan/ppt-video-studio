@@ -1161,4 +1161,13 @@ button {
 .api-clear { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .api-settings-status { color: #215e62; }
 .api-settings-note { color: #5e6e76; }
-@media (max-width: 560px) { .api-settings-grid { grid-template-columns: 1fr; } .api-settings-dialog { padding: 16px; } }
+.font-upload-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.font-upload-row input[type=file] { flex: 1 1 220px; width: auto; padding: 6px; }
+.font-upload-list { margin: 0; padding-left: 1.2rem; display: grid; gap: 4px; font-size: 12px; color: #24383b; }
+.field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.bgm-config-box { display: grid; gap: 8px; padding: 12px; border-radius: 14px; border: 1px solid var(--settings-border); background: rgba(255, 255, 255, 0.56); }
+.bgm-config-box small { color: #5e6e76; font-size: 0.78rem; line-height: 1.45; }
+.bgm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.legacy-import-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.legacy-import-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 560px) { .api-settings-grid, .field-pair { grid-template-columns: 1fr; } .api-settings-dialog { padding: 16px; } }

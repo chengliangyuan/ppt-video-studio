@@ -21,7 +21,13 @@ import {
   synthesizeSpeechWithQwen,
 } from "./modelApis.mjs";
 import { createNativePreviewCacheKey, ensureNativePreviewBundle } from "./nativePreview.mjs";
-import { resolveFontAssetStatus } from "./fontAssets.mjs";
+import {
+  MAX_UPLOAD_FONT_BYTES,
+  listUserFonts,
+  resolveFontAssetStatus,
+  resolveUserFontsDir,
+  saveUserFont,
+} from "./fontAssets.mjs";
 import { resolvePresentationRenderEngineStatus } from "./renderEngine.mjs";
 import { createAiSettingsStore } from "./aiSettings.mjs";
 import { isLocalRequest, resolvePublicFile } from "./httpSecurity.mjs";
@@ -32,17 +38,55 @@ import {
   resolveExportFile,
 } from "./exportsStore.mjs";
 import {
+  MAX_BGM_BYTES,
+  deleteProject,
+  deleteProjectBgmFile,
+  extractProjectIdFromUrl,
+  extractProjectSubpathFromUrl,
+  getProject as loadStoredProject,
+  isValidProjectId,
+  listProjects,
+  resolveProjectBgmFile,
+  resolveProjectSnapshotFile,
+  resolveProjectsDir,
+  saveProject,
+  saveProjectBgmFile,
+  syncSnapshotsToProjectDir,
+} from "./projectStore.mjs";
+import {
+  isValidSnapshotFileName,
+  isValidSnapshotProjectId,
+  renderPdfBufferToSnapshots,
+  renderPptxBufferToSnapshots,
+  resolvePdftoppmBinary,
+} from "./snapshotRenderer.mjs";
+import {
   FAST_RENDER_SEGMENT_SLIDE_COUNT,
   VIDEO_EXPORT_FRAME_RATE,
+  buildBgmMixFilterComplex,
+  buildCompatibleAacArgs,
   buildFastConcatMp4OutputArgs,
+  buildSegmentAss,
   buildSegmentFilterComplex,
   buildSegmentOutputArgs,
   buildWindowsCompatibleMp4OutputArgs,
+  buildXfadeFilterComplex,
   createRenderJobManager,
+  normalizeBgmVolume,
+  normalizeTransitionDurationSec,
   normalizeVideoExportMode,
+  normalizeVideoTransition,
   resolveFastRenderSegmentConcurrency,
   runFfmpegWithProgress,
 } from "./renderPipeline.mjs";
+import {
+  DEFAULT_SENTENCE_PAUSE_MS,
+  DEFAULT_SLIDE_PAUSE_MS,
+  measureAudioDurationSec,
+  normalizePauseMs,
+  resolveTtsCacheDir,
+  synthesizeSlideBySentence,
+} from "./ttsPipeline.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -53,6 +97,9 @@ const tempAudioDir = path.join(projectRoot, ".tmp-audio-cache");
 const tempVideoDir = path.join(projectRoot, ".tmp-video-cache");
 const localEnvPath = path.join(projectRoot, ".env.local");
 const downloadsDir = process.env.PPT_VIDEO_STUDIO_EXPORTS_DIR || path.join(homedir(), "Downloads");
+const projectsDir = resolveProjectsDir();
+const ttsCacheDir = resolveTtsCacheDir();
+const userFontsDir = resolveUserFontsDir();
 const port = Number(process.env.PORT || 5173);
 const aiSettings = createAiSettingsStore();
 const nativePreviewJobs = new Map();
@@ -133,45 +180,14 @@ function sanitizeNarrationText(value) {
     .trim();
 }
 
-function cacheKeyForTts(voiceProfile, text) {
-  const config = getAiConfig();
-  const usingQwenTts = hasQwenTts(config);
-  const effectiveQwenVoice = voiceProfile.qwenVoice || config.qwenTtsVoice;
-  const effectiveQwenInstructions = voiceProfile.fixedQwenVoice
-    ? config.qwenTtsInstructions
-    : voiceProfile.qwenInstructions;
-  return createHash("sha1")
-    .update(
-      JSON.stringify(
-        usingQwenTts
-          ? {
-              provider: "qwen",
-              qwenVoice: effectiveQwenVoice,
-              qwenInstructions: effectiveQwenInstructions,
-              qwenTtsModel: config.qwenTtsModel,
-              text,
-            }
-          : {
-              provider: "local-say",
-              voiceId: voiceProfile.id,
-              sayVoice: voiceProfile.sayVoice,
-              speechRate: voiceProfile.speechRate,
-              text,
-            },
-      ),
-    )
-    .digest("hex")
-    .slice(0, 20);
-}
+async function synthesizeLocalSaySentenceToFile(sentence, voiceProfile, targetPath) {
+  const tempId = randomUUID().slice(0, 12);
+  const tempTextPath = path.join(tempAudioDir, `${tempId}.txt`);
+  const tempAiffPath = path.join(tempAudioDir, `${tempId}.aiff`);
 
-async function ensureLocalSayAudio(slide, voiceProfile, cacheKey) {
-  const outputPath = path.join(generatedAudioDir, `${cacheKey}.m4a`);
-  if (!(await fileExists(outputPath))) {
-    const narration = sanitizeNarrationText(slide.narration);
-    const tempTextPath = path.join(tempAudioDir, `${cacheKey}.txt`);
-    const tempAiffPath = path.join(tempAudioDir, `${cacheKey}.aiff`);
-
-    await fs.writeFile(tempTextPath, narration, "utf8");
+  await fs.mkdir(tempAudioDir, { recursive: true });
+  await fs.writeFile(tempTextPath, sentence, "utf8");
+  try {
     await execFileAsync("/usr/bin/say", [
       "-v",
       voiceProfile.sayVoice,
@@ -188,89 +204,119 @@ async function ensureLocalSayAudio(slide, voiceProfile, cacheKey) {
       "-d",
       "aac",
       tempAiffPath,
-      outputPath,
+      targetPath,
     ]);
+  } finally {
     await Promise.allSettled([fs.unlink(tempTextPath), fs.unlink(tempAiffPath)]);
   }
-
-  return {
-    slideId: slide.id,
-    cacheKey,
-    url: `/generated/audio/${cacheKey}.m4a`,
-    voiceId: voiceProfile.id,
-    voiceName: voiceProfile.sayVoice,
-    speechRate: voiceProfile.speechRate,
-    provider: "local-say",
-  };
 }
 
-async function ensureQwenAudio(slide, voiceProfile, cacheKey) {
-  const config = getAiConfig();
-  const outputPath = path.join(generatedAudioDir, `${cacheKey}.wav`);
+async function synthesizeQwenSentenceToFile(sentence, voiceProfile, config, targetPath) {
+  const qwenResult = await synthesizeSpeechWithQwen({
+    text: sentence,
+    voiceProfile,
+    config,
+  });
 
-  if (!(await fileExists(outputPath))) {
-    const qwenResult = await synthesizeSpeechWithQwen({
-      text: slide.narration,
-      voiceProfile,
-      config,
-    });
-
-    let audioBuffer = null;
-    if (qwenResult.audioData) {
-      audioBuffer = Buffer.from(qwenResult.audioData, "base64");
-    } else if (qwenResult.audioUrl) {
-      const audioResponse = await fetch(qwenResult.audioUrl);
-      if (!audioResponse.ok) {
-        throw new Error(`Qwen 音频下载失败 (${audioResponse.status})`);
-      }
-      audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
+  let audioBuffer = null;
+  if (qwenResult.audioData) {
+    audioBuffer = Buffer.from(qwenResult.audioData, "base64");
+  } else if (qwenResult.audioUrl) {
+    const audioResponse = await fetch(qwenResult.audioUrl);
+    if (!audioResponse.ok) {
+      throw new Error(`Qwen 音频下载失败 (${audioResponse.status})`);
     }
-
-    if (!audioBuffer || audioBuffer.length === 0) {
-      throw new Error("Qwen TTS 没有返回可保存的音频数据。");
-    }
-
-    await fs.writeFile(outputPath, audioBuffer);
+    audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
   }
 
-  return {
-    slideId: slide.id,
-    cacheKey,
-    url: `/generated/audio/${cacheKey}.wav`,
-    voiceId: voiceProfile.id,
-    voiceName: voiceProfile.qwenVoice || config.qwenTtsVoice,
-    speechRate: voiceProfile.speechRate,
-    provider: "qwen",
-  };
+  if (!audioBuffer || audioBuffer.length === 0) {
+    throw new Error("Qwen TTS 没有返回可保存的音频数据。");
+  }
+
+  await fs.writeFile(targetPath, audioBuffer);
 }
 
-async function ensureAudioAsset(slide, voiceProfile) {
+async function ensureAudioAsset(slide, voiceProfile, options = {}) {
   const narration = sanitizeNarrationText(slide.narration);
   if (!narration) {
     throw new Error(`幻灯片 ${slide.id} 没有可生成语音的文稿。`);
   }
 
-  const cacheKey = cacheKeyForTts(voiceProfile, narration);
+  const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
+  const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
   const config = getAiConfig();
+
   if (hasQwenTts(config)) {
-    return ensureQwenAudio({ ...slide, narration }, voiceProfile, cacheKey);
+    const effectiveVoice = voiceProfile.qwenVoice || config.qwenTtsVoice;
+    const effectiveInstructions = voiceProfile.fixedQwenVoice
+      ? config.qwenTtsInstructions
+      : voiceProfile.qwenInstructions;
+
+    const asset = await synthesizeSlideBySentence({
+      slide: { ...slide, narration },
+      provider: "qwen",
+      model: config.qwenTtsModel,
+      voice: effectiveVoice,
+      instructions: effectiveInstructions,
+      sentenceExtension: ".wav",
+      ttsCacheDir,
+      generatedAudioDir,
+      ffmpegBin: ffmpegPath || "",
+      sentencePauseMs,
+      slidePauseMs,
+      synthesizeSentenceToFile: (sentence, tempPath) =>
+        synthesizeQwenSentenceToFile(sentence, voiceProfile, config, tempPath),
+    });
+
+    return {
+      ...asset,
+      voiceId: voiceProfile.id,
+      voiceName: effectiveVoice,
+      speechRate: voiceProfile.speechRate,
+    };
   }
 
   if (process.platform !== "darwin") {
     throw new Error("当前没有可用的在线 TTS 配置，并且本机不支持 macOS say 兜底。");
   }
 
-  return ensureLocalSayAudio({ ...slide, narration }, voiceProfile, cacheKey);
+  const asset = await synthesizeSlideBySentence({
+    slide: { ...slide, narration },
+    provider: "local-say",
+    model: `say-rate-${voiceProfile.speechRate}`,
+    voice: voiceProfile.sayVoice,
+    instructions: voiceProfile.id,
+    sentenceExtension: ".m4a",
+    ttsCacheDir,
+    generatedAudioDir,
+    ffmpegBin: ffmpegPath || "",
+    sentencePauseMs,
+    slidePauseMs,
+    synthesizeSentenceToFile: (sentence, tempPath) =>
+      synthesizeLocalSaySentenceToFile(sentence, voiceProfile, tempPath),
+  });
+
+  return {
+    ...asset,
+    voiceId: voiceProfile.id,
+    voiceName: voiceProfile.sayVoice,
+    speechRate: voiceProfile.speechRate,
+  };
 }
 
-function createTtsJobKey(voiceProfile, slides) {
+function createTtsJobKey(voiceProfile, slides, options = {}) {
+  const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
+  const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
   return createHash("sha1")
     .update(
       JSON.stringify({
+        v: 2,
         voiceId: voiceProfile.id,
         qwenVoice: voiceProfile.qwenVoice || "",
         fixedQwenVoice: Boolean(voiceProfile.fixedQwenVoice),
         speechRate: voiceProfile.speechRate,
+        sentencePauseMs,
+        slidePauseMs,
         slides: slides.map((slide) => ({
           id: String(slide?.id || ""),
           narration: sanitizeNarrationText(slide?.narration || ""),
@@ -307,14 +353,14 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
-async function generateTtsAssets(slides, voiceProfile, onProgress) {
+async function generateTtsAssets(slides, voiceProfile, onProgress, options = {}) {
   const totalSlides = slides.length;
   let completedSlides = 0;
 
   const assets = await mapWithConcurrency(slides, TTS_JOB_CONCURRENCY, async (slide, index) => {
     let asset;
     try {
-      asset = await ensureAudioAsset(slide, voiceProfile);
+      asset = await ensureAudioAsset(slide, voiceProfile, options);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error || "未知错误");
       throw new Error(`第 ${index + 1}/${totalSlides} 页语音生成失败：${message}`);
@@ -325,7 +371,7 @@ async function generateTtsAssets(slides, voiceProfile, onProgress) {
       totalSlides,
       completedSlides,
       progress: completedSlides / Math.max(totalSlides, 1),
-      message: `正在生成旁白音频（${completedSlides}/${totalSlides}）`,
+      message: `正在逐句生成旁白音频（${completedSlides}/${totalSlides}）`,
     });
     return asset;
   });
@@ -466,6 +512,26 @@ function resolveFastRenderSnapshotPath(projectId, slideIndex) {
   );
 }
 
+function resolveFastRenderSnapshotsDir(projectId) {
+  const normalizedId = sanitizeProjectId(projectId);
+  return path.join(tempVideoDir, "server-render-assets", normalizedId, "snapshots");
+}
+
+async function resolveRenderableSnapshotPath(projectId, slideIndex) {
+  const fastPath = resolveFastRenderSnapshotPath(projectId, slideIndex);
+  if (await fileExists(fastPath)) {
+    return fastPath;
+  }
+
+  const fileName = `${String(Number(slideIndex) + 1).padStart(4, "0")}.png`;
+  const stored = await resolveProjectSnapshotFile(projectsDir, sanitizeProjectId(projectId), fileName);
+  if (stored?.targetPath) {
+    return stored.targetPath;
+  }
+
+  return "";
+}
+
 function resolveGeneratedAudioPath(audioUrl) {
   const normalized = String(audioUrl || "");
   if (!normalized.startsWith("/generated/audio/")) {
@@ -581,12 +647,20 @@ async function renderFastVideo(payload, options = {}) {
 
   const projectId = sanitizeProjectId(payload.projectId || payload.title || "project");
   const exportMode = normalizeVideoExportMode(payload.exportMode);
+  const transition = normalizeVideoTransition(payload.transition, "none");
+  const transitionDurationSec = normalizeTransitionDurationSec(payload.transitionDurationSec);
+  const bgmEnabled = Boolean(payload.bgmEnabled);
+  const bgmVolume = normalizeBgmVolume(payload.bgmVolume);
   const renderKey = createHash("sha1")
     .update(
       JSON.stringify({
         projectId,
         fileName: payload.fileName || "",
         exportMode,
+        transition,
+        transitionDurationSec,
+        bgmEnabled,
+        bgmVolume,
         subtitleEnabled: Boolean(payload.subtitleEnabled),
         captionStyleId: payload.captionStyleId || "",
         slides: slides.map((slide) => ({
@@ -621,8 +695,8 @@ async function renderFastVideo(payload, options = {}) {
 
     for (const slide of slides) {
       const slideIndex = Number(slide.index) || 0;
-      const snapshotPath = resolveFastRenderSnapshotPath(projectId, slideIndex);
-      if (!(await fileExists(snapshotPath))) {
+      const snapshotPath = await resolveRenderableSnapshotPath(projectId, slideIndex);
+      if (!snapshotPath) {
         throw new Error(`第 ${slideIndex + 1} 页快照还没有上传到服务端。`);
       }
 
@@ -641,7 +715,12 @@ async function renderFastVideo(payload, options = {}) {
       });
     }
 
-    const slideBatches = splitIntoBatches(preparedSlides, FAST_RENDER_SEGMENT_SLIDE_COUNT);
+    const bgmFile = bgmEnabled ? await resolveProjectBgmFile(projectsDir, projectId) : null;
+    const useBgm = Boolean(bgmFile?.targetPath);
+    const useXfade = transition !== "none" && preparedSlides.length >= 2;
+    const segmentBatchSize = useXfade ? 1 : FAST_RENDER_SEGMENT_SLIDE_COUNT;
+
+    const slideBatches = splitIntoBatches(preparedSlides, segmentBatchSize);
     const batchDurations = slideBatches.map((batch) =>
       Math.max(
         0.2,
@@ -658,7 +737,7 @@ async function renderFastVideo(payload, options = {}) {
     const reportSegmentProgress = () => {
       const weighted =
         batchDurations.reduce((sum, duration, index) => sum + duration * batchProgress[index], 0) / totalDurationSec;
-      const overallProgress = 5 + weighted * 83;
+      const overallProgress = 5 + weighted * 80;
       onProgress?.({
         phase: "segments",
         progress: overallProgress,
@@ -681,12 +760,21 @@ async function renderFastVideo(payload, options = {}) {
         const manifestPath = path.join(manifestsDir, `${segmentOrder}.ffconcat`);
         await fs.writeFile(manifestPath, buildImageConcatManifest(segmentSlides), "utf8");
 
+        let assPath = "";
         let srtPath = "";
         if (payload.subtitleEnabled) {
-          const segmentSrt = buildSegmentSrt(segmentSlides);
-          if (segmentSrt.trim()) {
-            srtPath = path.join(subtitlesDir, `${segmentOrder}.srt`);
-            await fs.writeFile(srtPath, segmentSrt, "utf8");
+          const segmentAss = buildSegmentAss(segmentSlides, {
+            captionStyleId: payload.captionStyleId,
+          });
+          if (segmentAss.trim()) {
+            assPath = path.join(subtitlesDir, `${segmentOrder}.ass`);
+            await fs.writeFile(assPath, segmentAss, "utf8");
+          } else {
+            const segmentSrt = buildSegmentSrt(segmentSlides);
+            if (segmentSrt.trim()) {
+              srtPath = path.join(subtitlesDir, `${segmentOrder}.srt`);
+              await fs.writeFile(srtPath, segmentSrt, "utf8");
+            }
           }
         }
 
@@ -709,7 +797,9 @@ async function renderFastVideo(payload, options = {}) {
           buildSegmentFilterComplex({
             audioInputCount: segmentSlides.length,
             captionStyleId: payload.captionStyleId,
+            assPath,
             srtPath,
+            loudnorm: true,
           }),
           "-map",
           "[v]",
@@ -757,69 +847,240 @@ async function renderFastVideo(payload, options = {}) {
       concatListPath,
     ];
 
-    onProgress?.({
-      phase: "merging",
-      progress: 89,
-      message: "正在无损合并分段视频（-c copy +faststart）...",
-    });
-
     let mergeStrategy = "copy";
     let mergeFallbackReason = "";
 
-    try {
-      await runFfmpegWithProgress(
-        ffmpegPath,
-        [...baseConcatArgs, ...buildFastConcatMp4OutputArgs(mergedPath)],
-        {
-          onTimeSec(outTimeSec) {
-            const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
-            onProgress?.({
-              phase: "merging",
-              progress: 89 + ratio * 8,
-              message: "正在无损合并分段视频（-c copy +faststart）...",
-            });
-          },
-        },
-      );
-    } catch (copyError) {
-      mergeStrategy = "reencode-fallback";
-      mergeFallbackReason = copyError instanceof Error ? copyError.message : String(copyError || "copy 合并失败");
-      console.warn(`[renderFastVideo] -c copy 合并失败，自动回退一次重编码合并：${mergeFallbackReason}`);
-      await fs.unlink(mergedPath).catch(() => undefined);
+    const runXfadePass = async (segmentFiles, durations, targetPath, optionsPass = {}) => {
+      const xfadePlan = buildXfadeFilterComplex({
+        segmentDurations: durations,
+        transition,
+        transitionDurationSec,
+        bgmInputIndex: optionsPass.bgmPath ? segmentFiles.length : -1,
+        bgmVolume,
+      });
 
+      const xfadeArgs = ["-y"];
+      for (const filePath of segmentFiles) {
+        xfadeArgs.push("-i", filePath);
+      }
+      if (optionsPass.bgmPath) {
+        xfadeArgs.push("-stream_loop", "-1", "-i", optionsPass.bgmPath);
+      }
+      xfadeArgs.push(
+        "-filter_complex",
+        xfadePlan.filterComplex,
+        "-map",
+        xfadePlan.videoMapLabel,
+        "-map",
+        xfadePlan.audioMapLabel,
+        "-vsync",
+        "cfr",
+        ...buildWindowsCompatibleMp4OutputArgs(targetPath),
+      );
+
+      await runFfmpegWithProgress(ffmpegPath, xfadeArgs, {
+        onTimeSec(outTimeSec) {
+          optionsPass.onTimeSec?.(outTimeSec, xfadePlan.totalDurationSec);
+        },
+      });
+      return xfadePlan.totalDurationSec;
+    };
+
+    if (useXfade) {
+      mergeStrategy = useBgm ? "xfade+bgm-mix" : "xfade";
       onProgress?.({
         phase: "merging",
-        progress: 90,
-        message: "无损合并失败，正在自动回退一次重编码合并...",
+        progress: 86,
+        message: useBgm
+          ? "正在合成转场动画（xfade）并混入 BGM 背景音乐..."
+          : "正在合成页间淡入淡出转场（xfade）...",
+      });
+
+      const measuredDurations = await Promise.all(
+        renderedSegments.map(async (segmentPath, index) => {
+          try {
+            return await measureAudioDurationSec(segmentPath, { ffmpegBin: ffmpegPath });
+          } catch {
+            return batchDurations[index] || 0.5;
+          }
+        }),
+      );
+
+      const XFADE_GROUP_LIMIT = 18;
+      if (renderedSegments.length <= XFADE_GROUP_LIMIT) {
+        await runXfadePass(renderedSegments, measuredDurations, mergedPath, {
+          bgmPath: useBgm ? bgmFile.targetPath : "",
+          onTimeSec(outTimeSec, expectedSec) {
+            const ratio = Math.max(0, Math.min(1, outTimeSec / Math.max(0.2, expectedSec)));
+            onProgress?.({
+              phase: "merging",
+              progress: 86 + ratio * 11,
+              message: useBgm
+                ? "正在合成转场动画（xfade）并混入 BGM 背景音乐..."
+                : "正在合成页间淡入淡出转场（xfade）...",
+            });
+          },
+        });
+      } else {
+        // 分组层级 xfade，避免长课件（>18 页）同时打开过多输入流撑爆内存
+        const groupFiles = [];
+        const groupDurations = [];
+        const totalGroups = Math.ceil(renderedSegments.length / XFADE_GROUP_LIMIT);
+        for (let groupIndex = 0; groupIndex < totalGroups; groupIndex += 1) {
+          const start = groupIndex * XFADE_GROUP_LIMIT;
+          const end = Math.min(renderedSegments.length, start + XFADE_GROUP_LIMIT);
+          const sliceFiles = renderedSegments.slice(start, end);
+          const sliceDurs = measuredDurations.slice(start, end);
+          if (sliceFiles.length === 1) {
+            groupFiles.push(sliceFiles[0]);
+            groupDurations.push(sliceDurs[0]);
+            continue;
+          }
+          const groupOut = path.join(renderDir, `xfade-group-${String(groupIndex + 1).padStart(3, "0")}.mp4`);
+          const estDur = await runXfadePass(sliceFiles, sliceDurs, groupOut);
+          let actualDur = estDur;
+          try {
+            actualDur = await measureAudioDurationSec(groupOut, { ffmpegBin: ffmpegPath });
+          } catch {
+            // keep estimate
+          }
+          groupFiles.push(groupOut);
+          groupDurations.push(actualDur);
+          onProgress?.({
+            phase: "merging",
+            progress: 86 + ((groupIndex + 1) / (totalGroups + 1)) * 8,
+            message: `正在合成转场分组（${groupIndex + 1}/${totalGroups}）...`,
+          });
+        }
+
+        await runXfadePass(groupFiles, groupDurations, mergedPath, {
+          bgmPath: useBgm ? bgmFile.targetPath : "",
+          onTimeSec(outTimeSec, expectedSec) {
+            const ratio = Math.max(0, Math.min(1, outTimeSec / Math.max(0.2, expectedSec)));
+            onProgress?.({
+              phase: "merging",
+              progress: 94 + ratio * 3,
+              message: useBgm
+                ? "正在完成最终转场与 BGM 混音..."
+                : "正在完成最终转场合并...",
+            });
+          },
+        });
+      }
+    } else if (useBgm) {
+      mergeStrategy = "bgm-mix";
+      onProgress?.({
+        phase: "merging",
+        progress: 88,
+        message: "正在混入 BGM 背景音乐并封装 MP4...",
+      });
+
+      const bgmFilter = buildBgmMixFilterComplex({
+        bgmVolume,
+        voiceInputLabel: "[0:a]",
+        bgmInputLabel: "[1:a]",
+        outputLabel: "[a_mix]",
       });
 
       await runFfmpegWithProgress(
         ffmpegPath,
         [
           ...baseConcatArgs,
+          "-stream_loop",
+          "-1",
+          "-i",
+          bgmFile.targetPath,
+          "-filter_complex",
+          bgmFilter,
           "-map",
           "0:v:0",
           "-map",
-          "0:a:0",
-          "-vf",
-          `fps=${VIDEO_EXPORT_FRAME_RATE},setpts=PTS-STARTPTS,format=yuv420p`,
-          "-af",
-          "aresample=async=1:first_pts=0",
-          "-vsync",
-          "cfr",
-          ...buildWindowsCompatibleMp4OutputArgs(mergedPath),
+          "[a_mix]",
+          "-max_muxing_queue_size",
+          "1024",
+          "-c:v",
+          "copy",
+          ...buildCompatibleAacArgs(),
+          "-movflags",
+          "+faststart",
+          "-avoid_negative_ts",
+          "make_zero",
+          "-shortest",
+          mergedPath,
         ],
         {
           onTimeSec(outTimeSec) {
             const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
             onProgress?.({
               phase: "merging",
-              progress: 90 + ratio * 7,
-              message: "无损合并失败，正在自动回退一次重编码合并...",
+              progress: 88 + ratio * 9,
+              message: "正在混入 BGM 背景音乐并封装 MP4...",
             });
           },
         },
       );
+    } else {
+      onProgress?.({
+        phase: "merging",
+        progress: 89,
+        message: "正在无损合并分段视频（-c copy +faststart）...",
+      });
+
+      try {
+        await runFfmpegWithProgress(
+          ffmpegPath,
+          [...baseConcatArgs, ...buildFastConcatMp4OutputArgs(mergedPath)],
+          {
+            onTimeSec(outTimeSec) {
+              const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
+              onProgress?.({
+                phase: "merging",
+                progress: 89 + ratio * 8,
+                message: "正在无损合并分段视频（-c copy +faststart）...",
+              });
+            },
+          },
+        );
+      } catch (copyError) {
+        mergeStrategy = "reencode-fallback";
+        mergeFallbackReason = copyError instanceof Error ? copyError.message : String(copyError || "copy 合并失败");
+        console.warn(`[renderFastVideo] -c copy 合并失败，自动回退一次重编码合并：${mergeFallbackReason}`);
+        await fs.unlink(mergedPath).catch(() => undefined);
+
+        onProgress?.({
+          phase: "merging",
+          progress: 90,
+          message: "无损合并失败，正在自动回退一次重编码合并...",
+        });
+
+        await runFfmpegWithProgress(
+          ffmpegPath,
+          [
+            ...baseConcatArgs,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-vf",
+            `fps=${VIDEO_EXPORT_FRAME_RATE},setpts=PTS-STARTPTS,format=yuv420p`,
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-vsync",
+            "cfr",
+            ...buildWindowsCompatibleMp4OutputArgs(mergedPath),
+          ],
+          {
+            onTimeSec(outTimeSec) {
+              const ratio = Math.max(0, Math.min(1, outTimeSec / totalDurationSec));
+              onProgress?.({
+                phase: "merging",
+                progress: 90 + ratio * 7,
+                message: "无损合并失败，正在自动回退一次重编码合并...",
+              });
+            },
+          },
+        );
+      }
     }
 
     onProgress?.({
@@ -1276,14 +1537,18 @@ const server = createServer(async (request, response) => {
         return;
       }
 
+      const sentencePauseMs = normalizePauseMs(body.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
+      const slidePauseMs = normalizePauseMs(body.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
       const voicePayload = {
         id: voiceProfile.id,
         sayVoice: voiceProfile.sayVoice,
         qwenVoice: voiceProfile.qwenVoice || config.qwenTtsVoice,
         fixedQwenVoice: String(body.qwenFixedVoice || "").trim(),
         speechRate: voiceProfile.speechRate,
+        sentencePauseMs,
+        slidePauseMs,
       };
-      const jobId = createTtsJobKey(voiceProfile, slides);
+      const jobId = createTtsJobKey(voiceProfile, slides, { sentencePauseMs, slidePauseMs });
       const existingJob = ttsJobs.get(jobId);
       if (existingJob?.status === "ready" && existingJob.payload) {
         sendJson(response, 200, existingJob.payload);
@@ -1291,7 +1556,10 @@ const server = createServer(async (request, response) => {
       }
 
       const job = trackTtsJob(jobId, async (onProgress) => {
-        const assets = await generateTtsAssets(slides, voiceProfile, onProgress);
+        const assets = await generateTtsAssets(slides, voiceProfile, onProgress, {
+          sentencePauseMs,
+          slidePauseMs,
+        });
         return {
           assets,
           voice: voicePayload,
@@ -1352,14 +1620,63 @@ const server = createServer(async (request, response) => {
     }
 
     if (request.method === "GET" && request.url === "/api/render-engine/status") {
-      const renderEngineStatus = await resolvePresentationRenderEngineStatus(projectRoot);
-      const fontAssetStatus = await resolveFontAssetStatus(projectRoot);
+      const [renderEngineStatus, fontAssetStatus, pdftoppmPath] = await Promise.all([
+        resolvePresentationRenderEngineStatus(projectRoot),
+        resolveFontAssetStatus(projectRoot),
+        resolvePdftoppmBinary(),
+      ]);
       sendJson(response, 200, {
         ok: true,
         platform: process.platform,
         ...renderEngineStatus,
+        pdftoppmAvailable: Boolean(pdftoppmPath),
+        pdftoppmPath,
         fontAssets: fontAssetStatus,
       });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?")[0] === "/api/fonts") {
+      const files = await listUserFonts(userFontsDir);
+      sendJson(response, 200, {
+        ok: true,
+        fontsDir: userFontsDir,
+        files,
+      });
+      return;
+    }
+
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/fonts") {
+      const requestUrl = new URL(request.url, "http://127.0.0.1");
+      const fileName = String(requestUrl.searchParams.get("fileName") || "").trim();
+      if (!fileName) {
+        sendJson(response, 400, { error: "缺少字体文件名参数 fileName。" });
+        return;
+      }
+
+      const fontBuffer = await readRequestBuffer(request, MAX_UPLOAD_FONT_BYTES);
+      try {
+        const saved = await saveUserFont(userFontsDir, fileName, fontBuffer);
+        if (process.platform === "linux") {
+          await execFileAsync("fc-cache", ["-f", userFontsDir]).catch(() => undefined);
+        }
+        const files = await listUserFonts(userFontsDir);
+        sendJson(response, 200, {
+          ok: true,
+          file: {
+            fileName: saved.fileName,
+            ext: saved.ext,
+            sizeBytes: saved.sizeBytes,
+            modifiedAt: saved.modifiedAt,
+          },
+          files,
+        });
+      } catch (fontError) {
+        const statusCode = Number(fontError?.statusCode) || 400;
+        sendJson(response, statusCode, {
+          error: fontError instanceof Error ? fontError.message : "字体上传失败。",
+        });
+      }
       return;
     }
 
@@ -1454,7 +1771,123 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    if (request.method === "POST" && request.url.startsWith("/api/render/snapshot")) {
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshots/from-pptx") {
+      const requestUrl = new URL(request.url, "http://127.0.0.1");
+      const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
+      const fileName = String(requestUrl.searchParams.get("fileName") || "deck.pptx").trim();
+      if (!isValidSnapshotProjectId(projectId)) {
+        sendJson(response, 400, { error: "缺少有效的 projectId（仅允许字母、数字、连字符和下划线）。" });
+        return;
+      }
+
+      const sourceBuffer = await readRequestBuffer(request);
+      if (sourceBuffer.length === 0) {
+        sendJson(response, 400, { error: "没有收到可用的 PPTX 文件内容。" });
+        return;
+      }
+
+      try {
+        const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
+        const result = await renderPptxBufferToSnapshots({
+          buffer: sourceBuffer,
+          fileName,
+          projectId,
+          snapshotsDir,
+          generatedNativePreviewDir,
+          projectRoot,
+          ffmpegBin: ffmpegPath || "",
+          workRootDir: path.join(tempVideoDir, "snapshot-jobs"),
+        });
+        await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, projectId, {
+          createIfMissing: false,
+          replaceAll: true,
+        }).catch(() => undefined);
+        sendJson(response, 200, result);
+      } catch (renderError) {
+        const statusCode = Number(renderError?.statusCode) || 500;
+        sendJson(response, statusCode, {
+          error: renderError instanceof Error ? renderError.message : "服务端 PPTX 直出页图失败。",
+          code: renderError?.code || "",
+          fallback: renderError?.fallback || "",
+          pdfUrl: renderError?.pdfUrl || "",
+          manifest: renderError?.manifest || null,
+        });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshots/from-pdf") {
+      const requestUrl = new URL(request.url, "http://127.0.0.1");
+      const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
+      const fileName = String(requestUrl.searchParams.get("fileName") || "slides.pdf").trim();
+      if (!isValidSnapshotProjectId(projectId)) {
+        sendJson(response, 400, { error: "缺少有效的 projectId（仅允许字母、数字、连字符和下划线）。" });
+        return;
+      }
+
+      const sourceBuffer = await readRequestBuffer(request);
+      if (sourceBuffer.length === 0) {
+        sendJson(response, 400, { error: "没有收到可用的 PDF 文件内容。" });
+        return;
+      }
+
+      try {
+        const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
+        const result = await renderPdfBufferToSnapshots({
+          buffer: sourceBuffer,
+          fileName,
+          projectId,
+          snapshotsDir,
+          ffmpegBin: ffmpegPath || "",
+          workRootDir: path.join(tempVideoDir, "snapshot-jobs"),
+        });
+        await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, projectId, {
+          createIfMissing: false,
+          replaceAll: true,
+        }).catch(() => undefined);
+        sendJson(response, 200, result);
+      } catch (renderError) {
+        const statusCode = Number(renderError?.statusCode) || 500;
+        sendJson(response, statusCode, {
+          error: renderError instanceof Error ? renderError.message : "服务端 PDF 直出页图失败。",
+          code: renderError?.code || "",
+          fallback: renderError?.code === "PDFTOPPM_MISSING" ? "pdfjs" : "",
+        });
+      }
+      return;
+    }
+
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      request.url.split("?")[0].startsWith("/api/render/snapshots/")
+    ) {
+      const parsed = extractProjectSubpathFromUrl(request.url, "/api/render/snapshots/");
+      if (!parsed || parsed.segments.length !== 1 || !isValidSnapshotFileName(parsed.segments[0])) {
+        sendJson(response, 400, { error: "请求的页图路径无效。" });
+        return;
+      }
+
+      const fileInfo = await resolveProjectSnapshotFile(
+        projectsDir,
+        parsed.projectId,
+        parsed.segments[0],
+        resolveFastRenderSnapshotsDir(parsed.projectId),
+      );
+      if (!fileInfo) {
+        sendJson(response, 404, { error: "未找到对应的页图快照。" });
+        return;
+      }
+
+      await streamFileWithRange(fileInfo.targetPath, response, {
+        headOnly: request.method === "HEAD",
+        rangeHeader: request.headers.range,
+        contentType: "image/png",
+        cacheControl: "no-store",
+      });
+      return;
+    }
+
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshot") {
       const requestUrl = new URL(request.url, "http://127.0.0.1");
       const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
       const slideIndex = Number(requestUrl.searchParams.get("index"));
@@ -1472,11 +1905,172 @@ const server = createServer(async (request, response) => {
       const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
       const snapshotPath = path.join(snapshotsDir, `${String(slideIndex + 1).padStart(4, "0")}.png`);
       await fs.writeFile(snapshotPath, sourceBuffer);
+      await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, sanitizeProjectId(projectId), {
+        createIfMissing: false,
+        replaceAll: false,
+      }).catch(() => undefined);
       sendJson(response, 200, {
         ok: true,
         projectId: sanitizeProjectId(projectId),
         slideIndex,
       });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?")[0] === "/api/projects") {
+      const projects = await listProjects(projectsDir);
+      sendJson(response, 200, {
+        ok: true,
+        projects,
+      });
+      return;
+    }
+
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/projects") {
+      const payload = await readJsonBody(request);
+      const candidateId = String(payload?.id || payload?.project?.id || "").trim();
+      if (candidateId && !isValidProjectId(candidateId)) {
+        sendJson(response, 400, { error: "projectId 格式无效，仅允许字母、数字、连字符和下划线。" });
+        return;
+      }
+
+      try {
+        const fastSnapshotsDir = candidateId ? resolveFastRenderSnapshotsDir(candidateId) : "";
+        const saved = await saveProject(projectsDir, payload, {
+          fastRenderSnapshotsDir: fastSnapshotsDir,
+        });
+        sendJson(response, 200, {
+          ok: true,
+          ...saved,
+        });
+      } catch (projectError) {
+        const statusCode = Number(projectError?.statusCode) || 400;
+        sendJson(response, statusCode, {
+          error: projectError instanceof Error ? projectError.message : "保存项目失败。",
+        });
+      }
+      return;
+    }
+
+    if (request.url.split("?")[0].startsWith("/api/projects/")) {
+      const subpath = extractProjectSubpathFromUrl(request.url, "/api/projects/");
+      if (subpath && subpath.segments.length === 2 && subpath.segments[0] === "snapshots") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendText(response, 405, "Method not allowed");
+          return;
+        }
+        const fileName = subpath.segments[1];
+        if (!isValidSnapshotFileName(fileName)) {
+          sendJson(response, 400, { error: "请求的快照文件名无效。" });
+          return;
+        }
+        const fileInfo = await resolveProjectSnapshotFile(
+          projectsDir,
+          subpath.projectId,
+          fileName,
+          resolveFastRenderSnapshotsDir(subpath.projectId),
+        );
+        if (!fileInfo) {
+          sendJson(response, 404, { error: "未找到对应的项目页图快照。" });
+          return;
+        }
+        await streamFileWithRange(fileInfo.targetPath, response, {
+          headOnly: request.method === "HEAD",
+          rangeHeader: request.headers.range,
+          contentType: "image/png",
+          cacheControl: "no-store",
+        });
+        return;
+      }
+
+      if (subpath && subpath.segments.length === 1 && subpath.segments[0] === "bgm") {
+        if (request.method === "POST") {
+          const requestUrl = new URL(request.url, "http://127.0.0.1");
+          const fileName = String(requestUrl.searchParams.get("fileName") || "").trim();
+          if (!fileName) {
+            sendJson(response, 400, { error: "缺少 BGM 文件名参数 fileName。" });
+            return;
+          }
+          const bgmBuffer = await readRequestBuffer(request, MAX_BGM_BYTES);
+          try {
+            const saved = await saveProjectBgmFile(projectsDir, subpath.projectId, fileName, bgmBuffer);
+            sendJson(response, 200, {
+              ok: true,
+              projectId: saved.projectId,
+              fileName: saved.fileName,
+              storedName: saved.storedName,
+              sizeBytes: saved.sizeBytes,
+            });
+          } catch (bgmError) {
+            const statusCode = Number(bgmError?.statusCode) || 400;
+            sendJson(response, statusCode, {
+              error: bgmError instanceof Error ? bgmError.message : "BGM 上传失败。",
+            });
+          }
+          return;
+        }
+
+        if (request.method === "DELETE") {
+          const removed = await deleteProjectBgmFile(projectsDir, subpath.projectId);
+          sendJson(response, 200, {
+            ok: true,
+            projectId: subpath.projectId,
+            removed,
+          });
+          return;
+        }
+
+        if (request.method === "GET") {
+          const bgm = await resolveProjectBgmFile(projectsDir, subpath.projectId);
+          sendJson(response, 200, {
+            ok: true,
+            projectId: subpath.projectId,
+            hasBgm: Boolean(bgm),
+            fileName: bgm?.fileName || "",
+            sizeBytes: bgm?.sizeBytes || 0,
+          });
+          return;
+        }
+
+        sendText(response, 405, "Method not allowed");
+        return;
+      }
+
+      const projectId = extractProjectIdFromUrl(request.url, "/api/projects/");
+      if (!projectId) {
+        sendJson(response, 400, { error: "请求的项目 ID 无效。" });
+        return;
+      }
+
+      if (request.method === "GET") {
+        const entry = await loadStoredProject(projectsDir, projectId, {
+          fastRenderSnapshotsDir: resolveFastRenderSnapshotsDir(projectId),
+        });
+        if (!entry) {
+          sendJson(response, 404, { error: "未找到对应的服务端项目。" });
+          return;
+        }
+        sendJson(response, 200, {
+          ok: true,
+          ...entry,
+        });
+        return;
+      }
+
+      if (request.method === "DELETE") {
+        const deleted = await deleteProject(projectsDir, projectId);
+        if (!deleted) {
+          sendJson(response, 404, { error: "未找到要删除的服务端项目。" });
+          return;
+        }
+        sendJson(response, 200, {
+          ok: true,
+          id: projectId,
+        });
+        return;
+      }
+
+      sendText(response, 405, "Method not allowed");
       return;
     }
 

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 
 import { createSubsetPptxBuffer } from "./pptxSubset.mjs";
 import { normalizePptxFontsForRender, normalizePreviewHtmlFonts } from "./pptxFontMap.mjs";
+import { prepareLibreOfficeFontconfig } from "./fontAssets.mjs";
 import { resolvePresentationRenderEngineStatus } from "./renderEngine.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -302,11 +303,44 @@ async function prepareQuickLookBundle({
   });
 }
 
-async function convertPresentationToPdfWithLibreOffice({ previewRootDir, safeFileName, sourcePath, libreOfficeBinary }) {
+export async function buildLibreOfficeSpawnEnv({ previewRootDir, projectRoot = "", baseEnv = process.env } = {}) {
+  const fontconfig = await prepareLibreOfficeFontconfig({
+    projectRoot,
+    workDir: previewRootDir,
+    env: baseEnv,
+  });
+
+  // 通过 FONTCONFIG_FILE 把 vendor/office-fonts 与 $HOME/fonts 真正注入给 soffice，
+  // 即使下面为了隔离 LibreOffice 配置把 HOME 指向 previewRootDir，fontconfig 仍能加载自定义字体与系统字体。
+  const env = {
+    ...baseEnv,
+    HOME: previewRootDir,
+    FONTCONFIG_FILE: fontconfig.configPath,
+  };
+
+  return {
+    env,
+    fontconfig,
+  };
+}
+
+export async function convertPresentationToPdfWithLibreOffice({
+  previewRootDir,
+  safeFileName,
+  sourcePath,
+  libreOfficeBinary,
+  projectRoot = "",
+}) {
   const convertDir = path.join(previewRootDir, "libreoffice-pdf");
   const profileDir = path.join(previewRootDir, "libreoffice-profile");
   await fs.mkdir(convertDir, { recursive: true });
   await fs.mkdir(profileDir, { recursive: true });
+
+  const { env } = await buildLibreOfficeSpawnEnv({
+    previewRootDir,
+    projectRoot,
+    baseEnv: process.env,
+  });
 
   await execFileAsync(
     libreOfficeBinary,
@@ -327,10 +361,7 @@ async function convertPresentationToPdfWithLibreOffice({ previewRootDir, safeFil
       timeout: 180000,
       killSignal: "SIGKILL",
       maxBuffer: 16 * 1024 * 1024,
-      env: {
-        ...process.env,
-        HOME: previewRootDir,
-      },
+      env,
     },
   );
 
@@ -384,7 +415,8 @@ export async function ensureNativePreviewBundle({ buffer, fileName, generatedPre
   });
   const previewRootDir = path.join(generatedPreviewDir, cacheKey);
   const manifestPath = path.join(previewRootDir, "manifest.json");
-  const renderEngineStatus = await resolvePresentationRenderEngineStatus(path.resolve(generatedPreviewDir, "..", ".."));
+  const projectRoot = path.resolve(generatedPreviewDir, "..", "..");
+  const renderEngineStatus = await resolvePresentationRenderEngineStatus(projectRoot);
   const preferredStrategy = pickPresentationPreviewStrategy({ renderEngineStatus, engineHint });
 
   if (await fileNameExists(manifestPath)) {
@@ -418,6 +450,7 @@ export async function ensureNativePreviewBundle({ buffer, fileName, generatedPre
         safeFileName,
         sourcePath,
         libreOfficeBinary: renderEngineStatus.binaryPath,
+        projectRoot,
       });
       manifest = buildPdfPreviewManifest({
         previewRootDir,

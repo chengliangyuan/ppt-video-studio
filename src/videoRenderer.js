@@ -242,6 +242,8 @@ async function requestSpeechAssets(project, onProgress) {
     body: JSON.stringify({
       voiceId: project.voiceId,
       qwenFixedVoice: project.qwenFixedVoice || "",
+      sentencePauseMs: Number.isFinite(Number(project.sentencePauseMs)) ? Number(project.sentencePauseMs) : 250,
+      slidePauseMs: Number.isFinite(Number(project.slidePauseMs)) ? Number(project.slidePauseMs) : 450,
       slides: project.slides.map((slide) => ({
         id: slide.id,
         narration: slide.narration,
@@ -353,6 +355,10 @@ function loadAudioDurationSec(asset) {
     };
     audio.src = `${asset.url}?cacheKey=${asset.cacheKey}`;
   });
+}
+
+export function shouldUploadSlideSnapshot(snapshot) {
+  return Boolean(snapshot && !snapshot.serverReady);
 }
 
 async function uploadServerRenderSnapshot(projectId, snapshotIndex, snapshot) {
@@ -512,26 +518,37 @@ async function renderProjectToVideoFast(project, options = {}) {
       throw new Error(`没有找到第 ${index + 1} 页对应的原画面快照。`);
     }
 
+    const needUpload = shouldUploadSlideSnapshot(snapshot);
+    const hasMeasuredDuration = Number.isFinite(Number(asset.durationSec)) && Number(asset.durationSec) > 0;
+
     const [durationSec] = await Promise.all([
-      loadAudioDurationSec(asset),
-      uploadServerRenderSnapshot(project.id, index, snapshot),
+      hasMeasuredDuration ? Promise.resolve(Number(asset.durationSec)) : loadAudioDurationSec(asset),
+      needUpload ? uploadServerRenderSnapshot(project.id, index, snapshot) : Promise.resolve({ skipped: true }),
     ]);
 
     uploadedCount += 1;
     options.onProgress?.({
       phase: "preload",
       progress: 0.25 + (uploadedCount / Math.max(totalSlides, 1)) * 0.15,
-      message: `正在上传页面画面资源（${uploadedCount}/${totalSlides}）...`,
+      message: needUpload
+        ? `正在上传页面画面资源（${uploadedCount}/${totalSlides}）...`
+        : `正在校验服务端页图与语音资源（${uploadedCount}/${totalSlides}）...`,
       slideIndex: uploadedCount,
       totalSlides,
     });
+
+    const measuredCaptions =
+      Array.isArray(asset.captionSegments) && asset.captionSegments.length > 0 ? asset.captionSegments : null;
+    const captionSegments = project.subtitleEnabled
+      ? measuredCaptions || buildCaptionTimeline(slide.narration, durationSec)
+      : [];
 
     return {
       index,
       slideId: slide.id,
       audioUrl: asset.url,
       durationSec,
-      captionSegments: project.subtitleEnabled ? buildCaptionTimeline(slide.narration, durationSec) : [],
+      captionSegments,
     };
   });
 
@@ -555,6 +572,14 @@ async function renderProjectToVideoFast(project, options = {}) {
       exportMode: project.videoExportMode || "compatible",
       subtitleEnabled: project.subtitleEnabled,
       captionStyleId: project.captionStyleId,
+      transition: project.transition || "none",
+      transitionDurationSec: Number.isFinite(Number(project.transitionDurationSec))
+        ? Number(project.transitionDurationSec)
+        : 0.5,
+      sentencePauseMs: Number.isFinite(Number(project.sentencePauseMs)) ? Number(project.sentencePauseMs) : 250,
+      slidePauseMs: Number.isFinite(Number(project.slidePauseMs)) ? Number(project.slidePauseMs) : 450,
+      bgmEnabled: Boolean(project.bgmEnabled),
+      bgmVolume: Number.isFinite(Number(project.bgmVolume)) ? Number(project.bgmVolume) : 0.12,
       slides: slidePayloads,
     }),
   });

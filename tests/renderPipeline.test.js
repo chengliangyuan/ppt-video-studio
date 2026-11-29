@@ -9,11 +9,17 @@ import { fileURLToPath } from "node:url";
 
 import ffmpegPath from "ffmpeg-static";
 import {
+  LOUDNORM_FILTER,
+  buildAssDocument,
+  buildBgmMixFilterComplex,
   buildCompatibleH264Args,
   buildFastConcatMp4OutputArgs,
+  buildSegmentAss,
   buildSegmentFilterComplex,
   buildSegmentOutputArgs,
+  buildXfadeFilterComplex,
   createRenderJobManager,
+  formatAssTimestamp,
   parseFfmpegProgressLine,
   resolveFastRenderSegmentConcurrency,
 } from "../server/renderPipeline.mjs";
@@ -49,14 +55,82 @@ test("segment encoding args unify timescale, yuv420p, threads and aresample for 
   assert.equal(segmentArgs.includes("yuv420p"), true);
 
   const singleFilter = buildSegmentFilterComplex({ audioInputCount: 1, captionStyleId: "clean-bottom", srtPath: "" });
-  assert.match(singleFilter, /aresample=async=1:first_pts=0\[a\]/);
+  assert.match(singleFilter, /loudnorm=I=-16:TP=-1\.5:LRA=11,.*aresample=async=1:first_pts=0\[a\]/);
   assert.match(singleFilter, /format=yuv420p\[v\]/);
 
   const multiFilter = buildSegmentFilterComplex({ audioInputCount: 3, captionStyleId: "clean-bottom", srtPath: "" });
-  assert.match(multiFilter, /concat=n=3:v=0:a=1,aresample=async=1:first_pts=0\[a\]/);
+  assert.match(multiFilter, /concat=n=3:v=0:a=1,loudnorm=I=-16:TP=-1\.5:LRA=11,.*aresample=async=1:first_pts=0\[a\]/);
+
+  const assFilter = buildSegmentFilterComplex({
+    audioInputCount: 1,
+    captionStyleId: "clean-bottom",
+    assPath: "/tmp/seg.ass",
+    srtPath: "/tmp/seg.srt",
+  });
+  assert.match(assFilter, /ass='\/tmp\/seg\.ass'/);
+  assert.doesNotMatch(assFilter, /subtitles=/);
 
   const concatArgs = buildFastConcatMp4OutputArgs("/tmp/out.mp4");
   assert.deepEqual(concatArgs.slice(0, 4), ["-c", "copy", "-movflags", "+faststart"]);
+  assert.equal(LOUDNORM_FILTER, "loudnorm=I=-16:TP=-1.5:LRA=11");
+});
+
+test("ASS builder emits 1920x1080 PlayRes, proportional styles, and accurate timestamps", () => {
+  assert.equal(formatAssTimestamp(0), "0:00:00.00");
+  assert.equal(formatAssTimestamp(62.55), "0:01:02.55");
+
+  const ass = buildAssDocument(
+    [
+      { text: "第一句字幕。", startSec: 0, endSec: 2.25 },
+      { text: "第二句{测试}\n换行", startSec: 2.5, endSec: 5.1 },
+    ],
+    { captionStyleId: "contrast-bold", platform: "linux" },
+  );
+  assert.match(ass, /PlayResX: 1920/);
+  assert.match(ass, /PlayResY: 1080/);
+  assert.match(ass, /Style: Default,Noto Sans CJK SC,64,/);
+  assert.match(ass, /Dialogue: 0,0:00:00\.00,0:00:02\.25,Default,,0,0,0,,第一句字幕。/);
+  assert.match(ass, /Dialogue: 0,0:00:02\.50,0:00:05\.10,Default,,0,0,0,,第二句\\\{测试\\\}\\N换行/);
+
+  const segAss = buildSegmentAss([
+    { durationSec: 3.0, captionSegments: [{ text: "页1", startSec: 0, endSec: 2.5 }] },
+    { durationSec: 4.0, captionSegments: [{ text: "页2", startSec: 0, endSec: 3.0 }] },
+  ]);
+  assert.match(segAss, /Dialogue: 0,0:00:00\.00,0:00:02\.50,Default,,0,0,0,,页1/);
+  assert.match(segAss, /Dialogue: 0,0:00:03\.00,0:00:06\.00,Default,,0,0,0,,页2/);
+});
+
+test("BGM mix and xfade filter builders construct accurate offsets, acrossfade, and amix chains", () => {
+  const bgmFilter = buildBgmMixFilterComplex({ bgmVolume: 0.12 });
+  assert.match(bgmFilter, /volume=0\.120\[bgm_bed\]/);
+  assert.match(bgmFilter, /amix=inputs=2:duration=first:dropout_transition=2:normalize=0/);
+
+  const xfade = buildXfadeFilterComplex({
+    segmentDurations: [4.0, 5.0, 3.0],
+    transition: "fade",
+    transitionDurationSec: 0.5,
+  });
+  assert.equal(xfade.videoMapLabel, "[v_out]");
+  assert.equal(xfade.audioMapLabel, "[a_voice]");
+  assert.equal(xfade.effectiveTransitions.length, 2);
+  // Boundary 1: offset = 4.0 - 0.5 = 3.5; cumulative = 4.0 + 5.0 - 0.5 = 8.5
+  assert.equal(xfade.effectiveTransitions[0].offsetSec, 3.5);
+  // Boundary 2: offset = 8.5 - 0.5 = 8.0; cumulative = 8.5 + 3.0 - 0.5 = 11.0
+  assert.equal(xfade.effectiveTransitions[1].offsetSec, 8.0);
+  assert.equal(xfade.totalDurationSec, 11.0);
+  assert.match(xfade.filterComplex, /xfade=transition=fade:duration=0\.500:offset=3\.500\[vx_1\]/);
+  assert.match(xfade.filterComplex, /acrossfade=d=0\.500:c1=tri:c2=tri\[ax_1\]/);
+  assert.match(xfade.filterComplex, /xfade=transition=fade:duration=0\.500:offset=8\.000\[v_out\]/);
+
+  const xfadeWithBgm = buildXfadeFilterComplex({
+    segmentDurations: [3.0, 3.0],
+    transition: "fade",
+    transitionDurationSec: 0.5,
+    bgmInputIndex: 2,
+    bgmVolume: 0.15,
+  });
+  assert.equal(xfadeWithBgm.audioMapLabel, "[a_out]");
+  assert.match(xfadeWithBgm.filterComplex, /\[2:a\]aresample=async=1:first_pts=0,volume=0\.150\[bgm_bed\]/);
 });
 
 test("parseFfmpegProgressLine parses out_time_us, out_time and progress=end", () => {
@@ -278,4 +352,168 @@ test("async render HTTP flow returns 202, reports real progress, merges with -c 
   assert.ok(failedJob, "Missing snapshot job should fail");
   assert.equal(failedJob.status, "error");
   assert.match(failedJob.error, /快照还没有上传到服务端/);
+});
+
+test("real FFmpeg E2E supports xfade transition and bgm-mix merge strategies with ASS subtitles", { timeout: 30000 }, async (t) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ppt-render-p2-"));
+  const exportsDir = path.join(directory, "Downloads");
+  const configDir = path.join(directory, "config");
+  const projectsDir = path.join(directory, "projects");
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const generatedAudioDir = path.join(root, "generated", "audio");
+  const testAudioName = `test-p2-${Date.now()}.wav`;
+  const testAudioPath = path.join(generatedAudioDir, testAudioName);
+  const testBgmPath = path.join(directory, "bgm.wav");
+  const testImagePath = path.join(directory, "slide.png");
+
+  await fs.mkdir(exportsDir, { recursive: true });
+  await fs.mkdir(configDir, { recursive: true });
+  await fs.mkdir(projectsDir, { recursive: true });
+  await fs.mkdir(generatedAudioDir, { recursive: true });
+
+  await execFileAsync(ffmpegPath, [
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=0x164a4a:s=320x180:d=0.1",
+    "-frames:v",
+    "1",
+    testImagePath,
+  ]);
+  await execFileAsync(ffmpegPath, [
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=44100:duration=1.2",
+    testAudioPath,
+  ]);
+  await execFileAsync(ffmpegPath, [
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=220:sample_rate=44100:duration=1.0",
+    testBgmPath,
+  ]);
+  const pngBuffer = await fs.readFile(testImagePath);
+  const bgmBuffer = await fs.readFile(testBgmPath);
+
+  const server = spawn(process.execPath, ["server/devServer.mjs"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: "0",
+      PPT_VIDEO_STUDIO_CONFIG_DIR: configDir,
+      PPT_VIDEO_STUDIO_EXPORTS_DIR: exportsDir,
+      PPT_VIDEO_STUDIO_PROJECTS_DIR: projectsDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((resolve) => server.once("exit", resolve));
+  const projectId = `test-p2-${Date.now()}`;
+  const uploadedAssetsDir = path.join(root, ".tmp-video-cache", "server-render-assets", projectId);
+
+  t.after(async () => {
+    server.kill();
+    await exited;
+    await fs.rm(directory, { recursive: true, force: true });
+    await fs.unlink(testAudioPath).catch(() => undefined);
+    await fs.rm(uploadedAssetsDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  const base = await new Promise((resolve, reject) => {
+    let output = "";
+    server.stdout.on("data", (data) => {
+      output += data;
+      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/u);
+      if (match) resolve(match[0]);
+    });
+    server.once("error", reject);
+    server.once("exit", () => reject(new Error("Test server exited before startup")));
+  });
+
+  // Upload 2 snapshots + BGM
+  for (let index = 0; index < 2; index += 1) {
+    const res = await fetch(`${base}/api/render/snapshot?projectId=${encodeURIComponent(projectId)}&index=${index}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: pngBuffer,
+    });
+    assert.equal(res.status, 200);
+  }
+  const bgmRes = await fetch(`${base}/api/projects/${encodeURIComponent(projectId)}/bgm?fileName=bgm.wav`, {
+    method: "POST",
+    body: bgmBuffer,
+  });
+  assert.equal(bgmRes.status, 200);
+
+  async function runJob(body) {
+    const submitRes = await fetch(`${base}/api/render/video-fast`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(submitRes.status, 202);
+    const { jobId } = await submitRes.json();
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const job = await (await fetch(`${base}/api/render/jobs/${encodeURIComponent(jobId)}`)).json();
+      if (job.status === "done" || job.status === "error") {
+        return job;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    throw new Error("Render job timed out");
+  }
+
+  const baseSlides = [
+    {
+      index: 0,
+      slideId: "s1",
+      audioUrl: `/generated/audio/${testAudioName}`,
+      durationSec: 1.2,
+      captionSegments: [{ text: "Slide One", startSec: 0, endSec: 1.0 }],
+    },
+    {
+      index: 1,
+      slideId: "s2",
+      audioUrl: `/generated/audio/${testAudioName}`,
+      durationSec: 1.2,
+      captionSegments: [{ text: "Slide Two", startSec: 0, endSec: 1.0 }],
+    },
+  ];
+
+  // 1. xfade only
+  const xfadeJob = await runJob({
+    projectId,
+    title: "xfade-test",
+    fileName: "xfade-test.mp4",
+    exportMode: "compatible",
+    subtitleEnabled: true,
+    captionStyleId: "clean-bottom",
+    transition: "fade",
+    transitionDurationSec: 0.4,
+    bgmEnabled: false,
+    slides: baseSlides,
+  });
+  assert.equal(xfadeJob.status, "done", xfadeJob.error || "");
+  assert.equal(xfadeJob.result.mergeStrategy, "xfade");
+  assert.ok(xfadeJob.result.sizeBytes > 1000);
+
+  // 2. bgm-mix only (transition: none)
+  const bgmJob = await runJob({
+    projectId,
+    title: "bgm-test",
+    fileName: "bgm-test.mp4",
+    exportMode: "compatible",
+    subtitleEnabled: false,
+    transition: "none",
+    bgmEnabled: true,
+    bgmVolume: 0.12,
+    slides: baseSlides,
+  });
+  assert.equal(bgmJob.status, "done", bgmJob.error || "");
+  assert.equal(bgmJob.result.mergeStrategy, "bgm-mix");
+  assert.ok(bgmJob.result.sizeBytes > 1000);
 });

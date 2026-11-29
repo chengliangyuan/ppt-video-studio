@@ -73,6 +73,25 @@ export const VIDEO_EXPORT_MODES = [
 
 export const DEFAULT_VIDEO_EXPORT_MODE = "compatible";
 
+export const TRANSITION_OPTIONS = [
+  {
+    id: "fade",
+    name: "淡入淡出（0.5s xfade）",
+    description: "页间平滑淡入淡出，合并阶段重编码。",
+  },
+  {
+    id: "none",
+    name: "无转场（硬切 -c copy 最快）",
+    description: "无转场效果，无 BGM 时默认 -c copy 无损极速合并。",
+  },
+];
+
+export const DEFAULT_TRANSITION = "fade";
+export const DEFAULT_TRANSITION_DURATION_SEC = 0.5;
+export const DEFAULT_SENTENCE_PAUSE_MS = 250;
+export const DEFAULT_SLIDE_PAUSE_MS = 450;
+export const DEFAULT_BGM_VOLUME = 0.12;
+
 export const NARRATION_REVIEW_STATUS = {
   DRAFT: "draft",
   EDITED: "edited",
@@ -516,6 +535,24 @@ export function normalizeProjectDraft(project) {
   project.videoExportMode = VIDEO_EXPORT_MODES.some((mode) => mode.id === project.videoExportMode)
     ? project.videoExportMode
     : DEFAULT_VIDEO_EXPORT_MODE;
+  project.transition = TRANSITION_OPTIONS.some((item) => item.id === project.transition)
+    ? project.transition
+    : DEFAULT_TRANSITION;
+  project.transitionDurationSec =
+    Number.isFinite(Number(project.transitionDurationSec)) && Number(project.transitionDurationSec) > 0
+      ? clamp(Number(project.transitionDurationSec), 0.1, 2.0)
+      : DEFAULT_TRANSITION_DURATION_SEC;
+  project.sentencePauseMs = Number.isFinite(Number(project.sentencePauseMs))
+    ? clamp(Math.round(Number(project.sentencePauseMs)), 0, 5000)
+    : DEFAULT_SENTENCE_PAUSE_MS;
+  project.slidePauseMs = Number.isFinite(Number(project.slidePauseMs))
+    ? clamp(Math.round(Number(project.slidePauseMs)), 0, 5000)
+    : DEFAULT_SLIDE_PAUSE_MS;
+  project.bgmEnabled = Boolean(project.bgmEnabled);
+  project.bgmVolume = Number.isFinite(Number(project.bgmVolume))
+    ? clamp(Number(project.bgmVolume), 0, 1)
+    : DEFAULT_BGM_VOLUME;
+  project.bgmFileName = String(project.bgmFileName || "");
   project.contentTrack = project.contentTrack || buildContentTrackFromDeck(project, { sourceFileName: project.contentSourceFileName });
   project.visualTrack = project.visualTrack || buildPendingVisualTrack({ sourceFileName: project.visualSourceFileName });
   project.slides.forEach((slide) => {
@@ -590,6 +627,13 @@ export function buildProjectFromDeck(deck, options = {}) {
     qwenFixedVoice: "",
     captionStyleId: "clean-bottom",
     videoExportMode: DEFAULT_VIDEO_EXPORT_MODE,
+    transition: DEFAULT_TRANSITION,
+    transitionDurationSec: DEFAULT_TRANSITION_DURATION_SEC,
+    sentencePauseMs: DEFAULT_SENTENCE_PAUSE_MS,
+    slidePauseMs: DEFAULT_SLIDE_PAUSE_MS,
+    bgmEnabled: false,
+    bgmVolume: DEFAULT_BGM_VOLUME,
+    bgmFileName: "",
     subtitleEnabled: true,
     autoNarration: true,
     createdAt: new Date().toISOString(),
@@ -622,6 +666,13 @@ export function buildRenderPlan(project) {
       qwenFixedVoice: project.qwenFixedVoice || "",
       captionStyleId: project.captionStyleId,
       videoExportMode: project.videoExportMode || DEFAULT_VIDEO_EXPORT_MODE,
+      transition: project.transition || DEFAULT_TRANSITION,
+      transitionDurationSec: Number(project.transitionDurationSec || DEFAULT_TRANSITION_DURATION_SEC),
+      sentencePauseMs: Number.isFinite(Number(project.sentencePauseMs)) ? Number(project.sentencePauseMs) : DEFAULT_SENTENCE_PAUSE_MS,
+      slidePauseMs: Number.isFinite(Number(project.slidePauseMs)) ? Number(project.slidePauseMs) : DEFAULT_SLIDE_PAUSE_MS,
+      bgmEnabled: Boolean(project.bgmEnabled),
+      bgmVolume: Number.isFinite(Number(project.bgmVolume)) ? Number(project.bgmVolume) : DEFAULT_BGM_VOLUME,
+      bgmFileName: String(project.bgmFileName || ""),
       subtitleEnabled: project.subtitleEnabled,
       contentTrack: project.contentTrack,
       visualTrack: project.visualTrack,
@@ -684,7 +735,9 @@ export function generateSrtCaptions(project) {
 
   return project.slides
     .flatMap((slide) => {
-      const timeline = buildCaptionTimeline(slide.narration, slide.durationSec);
+      const measured =
+        Array.isArray(slide.captionSegments) && slide.captionSegments.length > 0 ? slide.captionSegments : null;
+      const timeline = measured || buildCaptionTimeline(slide.narration, slide.durationSec);
       const segments =
         timeline.length > 0
           ? timeline

@@ -212,6 +212,32 @@ test("normalizeProjectDraft backfills narration audit fields for older drafts", 
   assert.equal(legacyDraft.videoExportMode, "compatible");
   assert.equal(legacyDraft.contentTrack.strategy, "pptx-xml");
   assert.equal(legacyDraft.visualTrack.strategy, "native-preview");
+  assert.equal(legacyDraft.transition, "fade");
+  assert.equal(legacyDraft.transitionDurationSec, 0.5);
+  assert.equal(legacyDraft.sentencePauseMs, 250);
+  assert.equal(legacyDraft.slidePauseMs, 450);
+  assert.equal(legacyDraft.bgmEnabled, false);
+  assert.equal(legacyDraft.bgmVolume, 0.12);
+});
+
+test("generateSrtCaptions prefers measured slide captionSegments when present", () => {
+  const project = {
+    slides: [
+      {
+        id: "s1",
+        narration: "第一句。第二句。",
+        durationSec: 4.7,
+        captionSegments: [
+          { text: "第一句。", startSec: 0, endSec: 1.5 },
+          { text: "第二句。", startSec: 1.75, endSec: 4.25 },
+        ],
+      },
+    ],
+  };
+
+  const srt = generateSrtCaptions(project);
+  assert.match(srt, /00:00:00,000 --> 00:00:01,500/);
+  assert.match(srt, /00:00:01,750 --> 00:00:04,250/);
 });
 
 test("video export modes include fast and compatible choices", () => {

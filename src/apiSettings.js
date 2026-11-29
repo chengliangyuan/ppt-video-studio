@@ -28,6 +28,16 @@ export async function openApiSettings(onSaved) {
         <label class="field"><span>默认声音 ID（项目内声音选择优先）</span><input name="qwenTtsVoice" maxlength="128" /></label>
         <label class="field"><span>默认语音风格指令（仅 instruct 模型支持）</span><textarea name="qwenTtsInstructions" rows="3" maxlength="4000"></textarea></label>
       </fieldset>
+      <fieldset data-font-section>
+        <legend>自定义字体（LibreOffice 服务端直出渲染）</legend>
+        <p class="api-settings-note">上传自有授权的 .ttf / .otf 字体到服务端字体目录，供 PPT 转 PDF 与直出页图使用。</p>
+        <div class="font-upload-row">
+          <input type="file" accept=".ttf,.otf" data-font-input />
+          <button type="button" class="mini-button mini-button-accent" data-font-upload>上传字体</button>
+        </div>
+        <p class="api-settings-note" data-font-status>正在读取已上传字体...</p>
+        <ul class="font-upload-list" data-font-list></ul>
+      </fieldset>
       <p class="api-settings-status" role="status">正在读取设置...</p>
       <p class="api-settings-note">启用润色会将文本发送给模型服务商；启用配音会发送口播稿。保存设置本身不会发起付费调用。</p>
       <button type="submit" class="primary-button" disabled>保存设置</button>
@@ -37,8 +47,74 @@ export async function openApiSettings(onSaved) {
   const form = dialog.querySelector("form");
   const status = dialog.querySelector("[role=status]");
   const saveButton = dialog.querySelector("[type=submit]");
+  const fontInput = dialog.querySelector("[data-font-input]");
+  const fontUploadButton = dialog.querySelector("[data-font-upload]");
+  const fontStatus = dialog.querySelector("[data-font-status]");
+  const fontList = dialog.querySelector("[data-font-list]");
   dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
+
+  function renderFontFiles(files = []) {
+    if (!fontList || !fontStatus) return;
+    if (!Array.isArray(files) || files.length === 0) {
+      fontStatus.textContent = "尚未上传自定义字体。";
+      fontList.innerHTML = "";
+      return;
+    }
+    fontStatus.textContent = `已安装 ${files.length} 个用户自定义字体（新导入的 PPTX 会自动挂载）：`;
+    fontList.innerHTML = files
+      .map((item) => {
+        const kb = Math.max(1, Math.round((Number(item.sizeBytes) || 0) / 1024));
+        const li = document.createElement("li");
+        li.textContent = `${item.fileName} (${kb} KB)`;
+        return li.outerHTML;
+      })
+      .join("");
+  }
+
+  async function refreshFontList() {
+    try {
+      const response = await fetch("/api/fonts", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "读取字体列表失败。");
+      renderFontFiles(payload.files || []);
+    } catch (error) {
+      if (fontStatus) {
+        fontStatus.textContent = error instanceof Error ? error.message : "无法读取字体列表。";
+      }
+    }
+  }
+
+  if (fontUploadButton && fontInput) {
+    fontUploadButton.addEventListener("click", async () => {
+      const file = fontInput.files?.[0];
+      if (!file) {
+        if (fontStatus) fontStatus.textContent = "请先选择一个 .ttf 或 .otf 字体文件。";
+        return;
+      }
+      fontUploadButton.disabled = true;
+      if (fontStatus) fontStatus.textContent = `正在上传字体 ${file.name}...`;
+      try {
+        const response = await fetch(`/api/fonts?fileName=${encodeURIComponent(file.name)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: await file.arrayBuffer(),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || "字体上传失败。");
+        fontInput.value = "";
+        renderFontFiles(payload.files || []);
+        if (fontStatus) fontStatus.textContent = `字体 ${payload.file?.fileName || file.name} 上传成功。`;
+        onSaved?.({ type: "font" });
+      } catch (error) {
+        if (fontStatus) fontStatus.textContent = error instanceof Error ? error.message : "字体上传失败。";
+      } finally {
+        fontUploadButton.disabled = false;
+      }
+    });
+  }
+
+  void refreshFontList();
 
   function populate(settings) {
     for (const [name, value] of Object.entries(settings)) {

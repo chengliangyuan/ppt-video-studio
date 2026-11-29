@@ -6,6 +6,7 @@ import {
   buildExportDownloadUrl,
   pollServerRenderJob,
   replaceVideoExtension,
+  shouldUploadSlideSnapshot,
 } from "../src/videoRenderer.js";
 
 test("replaceVideoExtension swaps video suffix safely", () => {
@@ -132,4 +133,11 @@ test("non-macOS skips quicklook range preview request in main.js", async () => {
   assert.match(source, /function supportsQuickLookLeadPreview\(\)/);
   assert.match(source, /serverPlatform === "darwin"/);
   assert.match(source, /if \(!supportsQuickLookLeadPreview\(\)\) \{\s*return null;\s*\}/u);
+});
+
+test("shouldUploadSlideSnapshot skips uploading snapshots that are already ready on server", () => {
+  assert.equal(shouldUploadSlideSnapshot({ url: "/api/render/snapshots/p1/0001.png", serverReady: true }), false);
+  assert.equal(shouldUploadSlideSnapshot({ url: "blob:local", serverReady: false }), true);
+  assert.equal(shouldUploadSlideSnapshot({ url: "blob:local" }), true);
+  assert.equal(shouldUploadSlideSnapshot(null), false);
 });
