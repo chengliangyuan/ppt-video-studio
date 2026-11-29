@@ -127,32 +127,6 @@ export async function requestServerPptxSnapshots(projectId, fileName, bytes) {
   return payload;
 }
 
-export async function requestServerPdfSnapshots(projectId, file) {
-  const searchParams = new URLSearchParams();
-  searchParams.set("projectId", String(projectId || ""));
-  searchParams.set("fileName", String(file?.name || "slides.pdf"));
-
-  const body = file instanceof Blob ? await file.arrayBuffer() : file;
-  const response = await fetch(`/api/render/snapshots/from-pdf?${searchParams.toString()}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/pdf",
-    },
-    body,
-  });
-
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(payload.error ?? "服务端 PDF 直出页图失败。");
-    error.statusCode = response.status;
-    error.code = payload.code || "";
-    error.fallback = payload.fallback || "";
-    throw error;
-  }
-
-  return payload;
-}
-
 export async function requestNativePreviewBundle(fileName, bytes, options = {}) {
   const response = await fetch(buildNativePreviewRequestUrl(fileName, options), {
     method: "POST",

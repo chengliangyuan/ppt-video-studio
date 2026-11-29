@@ -1,9 +1,26 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-const rootFiles = new Set(["package.json", "package-lock.json", "index.html", "styles.css", ".gitignore", ".env.local.example", "README.md", "SECURITY.md", "CONTRIBUTING.md"]);
+const rootFiles = new Set([
+  "package.json",
+  "package-lock.json",
+  "index.html",
+  "styles.css",
+  ".gitignore",
+  ".env.local.example",
+  "README.md",
+  "SECURITY.md",
+  "CONTRIBUTING.md",
+  "Dockerfile",
+  "docker-compose.example.yml",
+]);
 export function isReleaseFile(file) {
-  return rootFiles.has(file) || /^(src\/[\w-]+\.js|server\/[\w-]+\.mjs|scripts\/[\w-]+\.mjs|tests\/[\w-]+\.test\.js|docs\/[\w-]+\.md|\.github\/workflows\/[\w-]+\.ya?ml)$/u.test(file);
+  return (
+    rootFiles.has(file) ||
+    /^(src\/[\w-]+\.js|server\/(?:(?:tts|routes)\/)?[\w-]+\.mjs|scripts\/[\w-]+\.mjs|tests\/[\w-]+\.test\.js|docs\/[\w-]+\.md|\.github\/workflows\/[\w-]+\.ya?ml)$/u.test(
+      file,
+    )
+  );
 }
 
 export async function listReleaseFiles(root) {
@@ -11,7 +28,7 @@ export async function listReleaseFiles(root) {
   for (const name of rootFiles) {
     if (await fs.lstat(path.join(root, name)).catch(() => null)) files.push(name);
   }
-  for (const directory of ["src", "server", "scripts", "tests", "docs", ".github/workflows"]) {
+  for (const directory of ["src", "server", "server/tts", "server/routes", "scripts", "tests", "docs", ".github/workflows"]) {
     const directoryPath = path.join(root, directory);
     const stat = await fs.lstat(directoryPath).catch(() => null);
     if (!stat) continue;

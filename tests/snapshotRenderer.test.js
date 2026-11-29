@@ -49,7 +49,7 @@ test("snapshotRenderer validates projectId, fileName, PPTX/PDF headers, PNG dime
   );
 });
 
-test("HTTP /api/render/snapshots/from-pptx and from-pdf validate inputs and handle missing pdftoppm gracefully", async (t) => {
+test("HTTP /api/render/snapshots/from-pptx validates inputs and /from-pdf returns 404", async (t) => {
   const dir = await fs.mkdtemp(path.join(tmpdir(), "ppt-snap-http-"));
   const configDir = path.join(dir, "config");
   const projectsDir = path.join(dir, "projects");
@@ -86,26 +86,26 @@ test("HTTP /api/render/snapshots/from-pptx and from-pdf validate inputs and hand
     server.once("exit", () => reject(new Error("Server exited before startup")));
   });
 
-  // Invalid projectId rejected
-  const badIdRes = await fetch(`${base}/api/render/snapshots/from-pdf?projectId=../evil`, {
+  // Removed PDF import endpoint must return 404
+  const removedPdfRes = await fetch(`${base}/api/render/snapshots/from-pdf?projectId=proj-1`, {
     method: "POST",
-    body: Buffer.from("%PDF-1.4\n"),
+    body: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+  assert.equal(removedPdfRes.status, 404);
+
+  // Invalid projectId rejected on from-pptx
+  const badIdRes = await fetch(`${base}/api/render/snapshots/from-pptx?projectId=../evil`, {
+    method: "POST",
+    body: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
   });
   assert.equal(badIdRes.status, 400);
 
-  // Empty body rejected
-  const emptyRes = await fetch(`${base}/api/render/snapshots/from-pdf?projectId=proj-1`, {
+  // Empty body rejected on from-pptx
+  const emptyRes = await fetch(`${base}/api/render/snapshots/from-pptx?projectId=proj-1`, {
     method: "POST",
     body: Buffer.alloc(0),
   });
   assert.equal(emptyRes.status, 400);
-
-  // Invalid PDF magic rejected
-  const badPdfRes = await fetch(`${base}/api/render/snapshots/from-pdf?projectId=proj-1`, {
-    method: "POST",
-    body: Buffer.from("NOT_PDF_DATA"),
-  });
-  assert.equal(badPdfRes.status, 400);
 
   // Invalid PPTX magic rejected
   const badPptxRes = await fetch(`${base}/api/render/snapshots/from-pptx?projectId=proj-1`, {
@@ -117,19 +117,6 @@ test("HTTP /api/render/snapshots/from-pptx and from-pdf validate inputs and hand
   // Traversal in GET /api/render/snapshots/ rejected
   const traversalGet = await fetch(`${base}/api/render/snapshots/..%2Fsecret/0001.png`);
   assert.equal(traversalGet.status, 400);
-
-  // When pdftoppm is missing on the container, from-pdf returns 501 with PDFTOPPM_MISSING & fallback hint
-  const systemPdftoppm = await resolvePdftoppmBinary();
-  if (!systemPdftoppm) {
-    const missingPdfRes = await fetch(`${base}/api/render/snapshots/from-pdf?projectId=proj-1`, {
-      method: "POST",
-      body: Buffer.from("%PDF-1.4\n%%EOF\n"),
-    });
-    assert.equal(missingPdfRes.status, 501);
-    const missingPayload = await missingPdfRes.json();
-    assert.equal(missingPayload.code, "PDFTOPPM_MISSING");
-    assert.equal(missingPayload.fallback, "pdfjs");
-  }
 });
 
 test("real pdftoppm PDF-to-1080p snapshot rendering (skipped when poppler-utils is absent in test container)", async (t) => {

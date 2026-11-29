@@ -33,6 +33,59 @@ export async function listServerExports() {
   return Array.isArray(payload.files) ? payload.files : [];
 }
 
+export async function listServerRenderJobs(fetchImpl = globalThis.fetch) {
+  const response = await fetchImpl("/api/render/jobs", {
+    cache: "no-store",
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload.error ?? "渲染队列状态读取失败。");
+  }
+  return Array.isArray(payload.jobs) ? payload.jobs : [];
+}
+
+export async function submitStoredProjectRenderJob(projectId, options = {}) {
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const response = await fetchImpl("/api/render/video-fast", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      projectId,
+      fromStoredProject: true,
+    }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload.error ?? `项目 ${projectId} 提交渲染失败。`);
+  }
+  return payload;
+}
+
+export async function submitBatchProjectRenderJobs(projectIds = [], options = {}) {
+  const uniqueIds = Array.from(new Set((Array.isArray(projectIds) ? projectIds : []).map((id) => String(id || "").trim()).filter(Boolean)));
+  const submitted = [];
+  const failed = [];
+
+  for (const projectId of uniqueIds) {
+    try {
+      const job = await submitStoredProjectRenderJob(projectId, options);
+      submitted.push(job);
+      options.onSubmitted?.(job);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error || "提交失败");
+      failed.push({ projectId, error: message });
+      options.onFailed?.({ projectId, error: message });
+    }
+  }
+
+  return {
+    submitted,
+    failed,
+  };
+}
+
 function isAcceptedJobResponse(response, payload) {
   return response.status === 202 && Boolean(payload?.jobId || payload?.status === "running" || payload?.status === "queued");
 }
@@ -242,6 +295,9 @@ async function requestSpeechAssets(project, onProgress) {
     body: JSON.stringify({
       voiceId: project.voiceId,
       qwenFixedVoice: project.qwenFixedVoice || "",
+      ttsProvider: project.ttsProvider || "",
+      edgeVoice: project.edgeVoice || "",
+      customTtsVoice: project.customTtsVoice || "",
       sentencePauseMs: Number.isFinite(Number(project.sentencePauseMs)) ? Number(project.sentencePauseMs) : 250,
       slidePauseMs: Number.isFinite(Number(project.slidePauseMs)) ? Number(project.slidePauseMs) : 450,
       slides: project.slides.map((slide) => ({

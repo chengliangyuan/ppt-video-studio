@@ -2,9 +2,11 @@
   "name": "ppt-video-studio",
   "version": "1.0.0",
   "private": true,
-  "description": "Local PPTX/PDF to narrated video studio with editable scripts and subtitles",
+  "description": "Local PPTX to narrated video studio with editable scripts and subtitles",
   "license": "UNLICENSED",
-  "engines": { "node": ">=22.13.0" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "node server/devServer.mjs",
@@ -20,6 +22,7 @@
     "ffmpeg-static": "^5.3.0",
     "html-to-image": "^1.11.13",
     "pdfjs-dist": "^5.5.207",
-    "pptxtojson": "^1.12.1"
+    "pptxtojson": "^1.12.1",
+    "ws": "^8.23.1"
   }
 }

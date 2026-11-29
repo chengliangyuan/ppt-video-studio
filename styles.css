@@ -341,7 +341,7 @@ button {
 
 .import-action-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 10px;
 }
 
@@ -1170,4 +1170,12 @@ button {
 .bgm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .legacy-import-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .legacy-import-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.library-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.library-select-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.library-select-label input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent-emerald); }
+.library-item.is-selected { border-color: rgba(31, 138, 112, 0.36); background: linear-gradient(180deg, rgba(240, 252, 248, 0.85), rgba(246, 243, 238, 0.72)); }
+.queue-badge-queued { background: rgba(225, 160, 65, 0.16); color: #8c5a10; }
+.queue-badge-running { background: rgba(31, 138, 112, 0.16); color: #145c4b; }
+.queue-badge-done { background: rgba(31, 138, 112, 0.22); color: #114d3f; }
+.queue-badge-error { background: rgba(208, 95, 78, 0.18); color: #9c3323; }
 @media (max-width: 560px) { .api-settings-grid, .field-pair { grid-template-columns: 1fr; } .api-settings-dialog { padding: 16px; } }

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  NARRATION_REFINE_CONCURRENCY,
   buildDeepSeekRequestOptions,
   buildNarrationReviewChunks,
   buildNarrationReviewPrompt,
@@ -9,11 +10,16 @@ import {
   buildNarrationRefinePrompt,
   collectRepeatedNarrationOpenings,
   getAiConfig,
+  measureSlideBodyTextLength,
   messageLooksRetryable,
   parseEnvFile,
   parseJsonObjectFromModelOutput,
   qwenTtsModelSupportsInstructions,
+  refineSlideNarration,
+  refineSlidesWithConcurrency,
+  requestVisionNarrationFromQwen,
   resolveRateLimitRetryDelayMs,
+  shouldUseVisionForSlide,
 } from "../server/modelApis.mjs";
 
 test("parseEnvFile reads simple key value pairs", () => {
@@ -245,4 +251,260 @@ test("resolveRateLimitRetryDelayMs honors retry-after seconds", () => {
 test("resolveRateLimitRetryDelayMs falls back to exponential backoff", () => {
   assert.equal(resolveRateLimitRetryDelayMs("", 0, 2500), 2500);
   assert.equal(resolveRateLimitRetryDelayMs("", 2, 2500), 10000);
+});
+
+test("prompt templates and length tiers customize both refine and review system prompts without forced detailMode expansion", async () => {
+  const sampleSlide = {
+    index: 2,
+    title: "架构演进",
+    bodyPoints: ["服务端出图", "异步队列"],
+    sourceParagraphs: ["服务端出图", "异步队列"],
+    rawText: "架构演进 服务端出图 异步队列",
+    narration: "原稿",
+  };
+
+  const productPrompt = buildNarrationRefinePrompt({
+    projectTitle: "季度汇报",
+    slide: sampleSlide,
+    voiceProfile: { tone: "干练" },
+    templateId: "product",
+    lengthMode: "brief",
+  });
+  assert.match(productPrompt.systemPrompt, /产品负责人/);
+  assert.match(productPrompt.systemPrompt, /目标长度档位（简明）/);
+  assert.match(productPrompt.systemPrompt, /切忌啰嗦和强行凑字数/);
+
+  const customPrompt = buildNarrationRefinePrompt({
+    projectTitle: "技术内训",
+    slide: sampleSlide,
+    voiceProfile: { tone: "专业" },
+    templateId: "custom",
+    lengthMode: "detailed",
+    customPrompt: "请使用资深架构师视角，强调容错设计。",
+  });
+  assert.match(customPrompt.systemPrompt, /自定义模板指令：请使用资深架构师视角，强调容错设计。/);
+  assert.match(customPrompt.systemPrompt, /目标长度档位（详细）/);
+
+  const reviewPrompt = buildNarrationReviewPrompt({
+    projectTitle: "季度汇报",
+    slides: [{ ...sampleSlide, id: "s2", narrationLocked: false }],
+    voiceProfile: { tone: "干练" },
+    chunkIndex: 1,
+    totalChunks: 1,
+    templateId: "brief",
+    lengthMode: "brief",
+  });
+  assert.match(reviewPrompt.systemPrompt, /当前写稿模板：简明速览/);
+  assert.match(reviewPrompt.systemPrompt, /绝不强行扩写凑字数/);
+
+  // Verify refineSlideNarration calls provider ONCE even for short narration (no detailMode 2x call)
+  let callCount = 0;
+  const result = await refineSlideNarration({
+    projectTitle: "测试项目",
+    slide: sampleSlide,
+    voiceProfile: { tone: "简明" },
+    config: { deepseekApiKey: "fake-key", deepseekModel: "deepseek-chat", deepseekThinking: "disabled" },
+    templateId: "brief",
+    lengthMode: "brief",
+    fetchImpl: async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ narration: "简短核心结论。" }) } }],
+        }),
+      };
+    },
+  });
+  assert.equal(callCount, 1);
+  assert.equal(result.narration, "简短核心结论。");
+});
+
+test("refineSlidesWithConcurrency enforces concurrency limit 3 and preserves exact slide order", async () => {
+  assert.equal(NARRATION_REFINE_CONCURRENCY, 3);
+  const slides = Array.from({ length: 7 }, (_, i) => ({
+    id: `slide-${i + 1}`,
+    index: i + 1,
+    title: `标题 ${i + 1}`,
+    bodyPoints: [`这是第 ${i + 1} 页的完整正文要点描述内容，字数足够长不会触发看图。`],
+    rawText: `这是第 ${i + 1} 页的完整正文要点描述内容，字数足够长不会触发看图。`,
+    narration: "",
+  }));
+
+  let active = 0;
+  let maxActive = 0;
+  const delays = [60, 10, 45, 5, 35, 15, 25];
+
+  const batch = await refineSlidesWithConcurrency({
+    projectTitle: "并发测试",
+    slides,
+    voiceProfile: { tone: "自然" },
+    config: { deepseekApiKey: "fake-ds" },
+    concurrency: NARRATION_REFINE_CONCURRENCY,
+    refineSlideImpl: async ({ slide }) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      const delay = delays[slide.index - 1] ?? 10;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      active -= 1;
+      return {
+        narration: `润色稿-${slide.index}`,
+        provider: "deepseek",
+        model: "deepseek-chat",
+      };
+    },
+  });
+
+  assert.equal(maxActive, 3);
+  assert.deepEqual(
+    batch.slides.map((s) => [s.id, s.narration]),
+    slides.map((s) => [s.id, `润色稿-${s.index}`]),
+  );
+  assert.equal(batch.provider, "deepseek");
+  assert.equal(batch.visionCount, 0);
+});
+
+test("vision script triggers only when enabled, sparse body text, snapshot present, and DashScope key configured", async () => {
+  const sparseSlide = {
+    id: "slide-chart",
+    index: 3,
+    title: "系统总体架构图",
+    bodyPoints: ["系统总体架构图", "核心链路"],
+    sourceParagraphs: ["系统总体架构图", "核心链路"],
+    rawText: "系统总体架构图 核心链路",
+    notesText: "",
+  };
+  const denseSlide = {
+    id: "slide-dense",
+    index: 4,
+    title: "规范细则",
+    bodyPoints: ["第一条：所有操作必须遵循标准流程并保留完整审计记录，确保可追溯性与合规要求落实到位。"],
+    rawText: "规范细则 第一条：所有操作必须遵循标准流程并保留完整审计记录，确保可追溯性与合规要求落实到位。",
+  };
+
+  assert.equal(measureSlideBodyTextLength(sparseSlide) < 30, true);
+  assert.equal(measureSlideBodyTextLength(denseSlide) >= 30, true);
+
+  // Disabled -> false
+  assert.equal(
+    shouldUseVisionForSlide(sparseSlide, {
+      visionScriptEnabled: false,
+      visionMinTextLength: 30,
+      hasSnapshotImage: true,
+      hasDashscopeKey: true,
+    }),
+    false,
+  );
+  // Missing snapshot -> false
+  assert.equal(
+    shouldUseVisionForSlide(sparseSlide, {
+      visionScriptEnabled: true,
+      visionMinTextLength: 30,
+      hasSnapshotImage: false,
+      hasDashscopeKey: true,
+    }),
+    false,
+  );
+  // Missing DashScope key -> false
+  assert.equal(
+    shouldUseVisionForSlide(sparseSlide, {
+      visionScriptEnabled: true,
+      visionMinTextLength: 30,
+      hasSnapshotImage: true,
+      hasDashscopeKey: false,
+    }),
+    false,
+  );
+  // Dense slide -> false
+  assert.equal(
+    shouldUseVisionForSlide(denseSlide, {
+      visionScriptEnabled: true,
+      visionMinTextLength: 30,
+      hasSnapshotImage: true,
+      hasDashscopeKey: true,
+    }),
+    false,
+  );
+  // Sparse + snapshot + key + enabled -> true
+  assert.equal(
+    shouldUseVisionForSlide(sparseSlide, {
+      visionScriptEnabled: true,
+      visionMinTextLength: 30,
+      hasSnapshotImage: true,
+      hasDashscopeKey: true,
+    }),
+    true,
+  );
+  // Custom threshold works
+  assert.equal(
+    shouldUseVisionForSlide(sparseSlide, {
+      visionScriptEnabled: true,
+      visionMinTextLength: 2,
+      hasSnapshotImage: true,
+      hasDashscopeKey: true,
+    }),
+    false,
+  );
+
+  // Verify requestVisionNarrationFromQwen payload structure
+  const capturedBodies = [];
+  const visionRes = await requestVisionNarrationFromQwen({
+    projectTitle: "架构评审",
+    slide: sparseSlide,
+    voiceProfile: { tone: "专业" },
+    imageBuffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    config: { dashscopeApiKey: "bailian-key", qwenVlModel: "qwen-vl-plus" },
+    templateId: "product",
+    lengthMode: "standard",
+    fetchImpl: async (url, init) => {
+      capturedBodies.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ narration: "这张架构图展示了核心链路。" }) } }],
+        }),
+      };
+    },
+  });
+
+  assert.equal(visionRes.provider, "qwen-vl");
+  assert.equal(visionRes.usedVision, true);
+  assert.equal(visionRes.narration, "这张架构图展示了核心链路。");
+  assert.equal(capturedBodies[0].url, "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+  assert.equal(capturedBodies[0].headers.Authorization, "Bearer bailian-key");
+  assert.equal(capturedBodies[0].body.model, "qwen-vl-plus");
+  assert.equal(capturedBodies[0].body.messages[1].content[0].type, "image_url");
+  assert.match(capturedBodies[0].body.messages[1].content[0].image_url.url, /^data:image\/png;base64,/);
+
+  // Mixed batch routes sparse slide to vision and dense slide to text
+  const batch = await refineSlidesWithConcurrency({
+    projectTitle: "混合页测试",
+    slides: [sparseSlide, denseSlide],
+    voiceProfile: { tone: "自然" },
+    config: { deepseekApiKey: "ds-key", dashscopeApiKey: "qwen-key", qwenVlModel: "qwen-vl-plus" },
+    visionScriptEnabled: true,
+    visionMinTextLength: 30,
+    resolveSlideSnapshotBuffer: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    visionSlideImpl: async ({ slide }) => ({
+      narration: `看图稿-${slide.id}`,
+      provider: "qwen-vl",
+      usedVision: true,
+    }),
+    refineSlideImpl: async ({ slide }) => ({
+      narration: `文本稿-${slide.id}`,
+      provider: "deepseek",
+    }),
+  });
+  assert.equal(batch.visionCount, 1);
+  assert.deepEqual(
+    batch.slides.map((s) => [s.id, s.provider, s.usedVision, s.narration]),
+    [
+      ["slide-chart", "qwen-vl", true, "看图稿-slide-chart"],
+      ["slide-dense", "deepseek", false, "文本稿-slide-dense"],
+    ],
+  );
 });

@@ -563,13 +563,17 @@ export function createRenderJobManager({ maxRetainedJobs = 50 } = {}) {
   const jobs = new Map();
   let queueTail = Promise.resolve();
 
-  function snapshot(job) {
+  function snapshot(job, queuePosition = 0) {
     const base = {
       jobId: job.jobId,
+      projectId: job.projectId || "",
+      title: job.title || "",
+      fileName: job.fileName || "",
       status: job.status,
       progress: job.progress,
       phase: job.phase,
       message: job.message,
+      queuePosition,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
     };
@@ -583,6 +587,19 @@ export function createRenderJobManager({ maxRetainedJobs = 50 } = {}) {
     }
 
     return base;
+  }
+
+  function computeQueuePosition(targetJobId) {
+    let position = 0;
+    for (const job of jobs.values()) {
+      if (job.status === "queued") {
+        position += 1;
+        if (job.jobId === targetJobId) {
+          return position;
+        }
+      }
+    }
+    return 0;
   }
 
   function pruneOldJobs() {
@@ -600,10 +617,13 @@ export function createRenderJobManager({ maxRetainedJobs = 50 } = {}) {
     }
   }
 
-  function submit(runner) {
+  function submit(runner, meta = {}) {
     const now = new Date().toISOString();
     const job = {
       jobId: randomUUID(),
+      projectId: String(meta?.projectId || ""),
+      title: String(meta?.title || ""),
+      fileName: String(meta?.fileName || ""),
       status: "queued",
       progress: 0,
       phase: "queued",
@@ -660,16 +680,31 @@ export function createRenderJobManager({ maxRetainedJobs = 50 } = {}) {
     };
 
     queueTail = queueTail.then(execute, execute);
-    return snapshot(job);
+    return snapshot(job, computeQueuePosition(job.jobId));
   }
 
   function get(jobId) {
     const job = jobs.get(String(jobId || ""));
-    return job ? snapshot(job) : null;
+    return job ? snapshot(job, computeQueuePosition(job.jobId)) : null;
+  }
+
+  function list() {
+    let queuedRank = 0;
+    const positions = new Map();
+    for (const job of jobs.values()) {
+      if (job.status === "queued") {
+        queuedRank += 1;
+        positions.set(job.jobId, queuedRank);
+      }
+    }
+    return Array.from(jobs.values())
+      .reverse()
+      .map((job) => snapshot(job, positions.get(job.jobId) || 0));
   }
 
   return {
     submit,
     get,
+    list,
   };
 }

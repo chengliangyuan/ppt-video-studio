@@ -1,8 +1,12 @@
 import {
   CAPTION_PRESETS,
+  EDGE_TTS_VOICES,
+  NARRATION_LENGTH_OPTIONS,
   NARRATION_REVIEW_STATUS,
+  NARRATION_TEMPLATES,
   QWEN_VOICE_OPTIONS,
   TRANSITION_OPTIONS,
+  TTS_PROVIDER_OPTIONS,
   VIDEO_EXPORT_MODES,
   VOICE_PRESETS,
   buildPendingVisualTrack,
@@ -45,17 +49,17 @@ import {
   createNativePreviewSnapshots,
   prepareNativePreviewSource,
   requestNativePreviewBundle,
-  requestServerPdfSnapshots,
   requestServerPptxSnapshots,
   revokeNativePreviewSource,
 } from "./nativePreview.js";
-import { createPdfPreviewSnapshots, preparePdfPreviewFile, preparePdfPreviewSource, revokePdfPreviewSource } from "./pdfPreview.js";
 import {
   buildExportDownloadUrl,
   listServerExports,
+  listServerRenderJobs,
   pollServerRenderJob,
   preloadAudioAssets,
   renderProjectToVideo,
+  submitBatchProjectRenderJobs,
 } from "./videoRenderer.js";
 
 const STORAGE_KEY = "ppt-video-studio-draft";
@@ -74,7 +78,6 @@ let previewGainNode = null;
 let previewPlaybackToken = 0;
 const previewAudioCache = new Map();
 let sourcePptxBytes = null;
-let sourcePdfFile = null;
 let preparedVisualSourcePromise = null;
 let preparedVisualSource = null;
 let nativePreviewBundlePromise = null;
@@ -87,9 +90,9 @@ let snapshotBackgroundPromise = null;
 let draftSnapshotPersistTimerId = null;
 let draftSnapshotPersistProjectId = "";
 let serverDraftSaveTimerId = null;
+let renderQueuePollTimerId = null;
 const pendingDraftSnapshotIndexes = new Set();
 let pendingImportPptxFile = null;
-let pendingImportPdfFile = null;
 const uiMemory = {
   windowScrollY: 0,
   slideListScrollTop: 0,
@@ -169,6 +172,13 @@ const state = {
     items: [],
     loading: false,
     error: "",
+    selectedIds: [],
+    batchSubmitting: false,
+  },
+  renderQueue: {
+    jobs: [],
+    loading: false,
+    error: "",
   },
   legacyImport: {
     items: [],
@@ -182,7 +192,17 @@ const state = {
   },
   importSelection: {
     pptxName: "",
-    pdfName: "",
+  },
+  aiSettings: {
+    ttsProvider: "qwen",
+    edgeTtsVoice: "zh-CN-XiaoxiaoNeural",
+    customTtsBaseUrl: "",
+    customTtsModel: "kokoro",
+    customTtsVoice: "zf_xiaoxiao",
+    qwenVlModel: "qwen-vl-plus",
+    visionMinTextLength: "30",
+    qwenConfigured: false,
+    deepseekConfigured: false,
   },
 };
 
@@ -327,13 +347,11 @@ function scheduleDraftSnapshotPersist(project = getProject(), options = {}) {
 function syncPendingImportSelection() {
   state.importSelection = {
     pptxName: pendingImportPptxFile?.name || "",
-    pdfName: pendingImportPdfFile?.name || "",
   };
 }
 
 function clearPendingImportSelection(options = {}) {
   pendingImportPptxFile = null;
-  pendingImportPdfFile = null;
   syncPendingImportSelection();
   if (options.render) {
     render();
@@ -359,13 +377,9 @@ function restoreUiMemory() {
 function queueImportFiles(fileList) {
   const files = Array.from(fileList || []);
   const nextPptx = files.find((file) => /\.pptx$/i.test(file.name));
-  const nextPdf = files.find((file) => /\.pdf$/i.test(file.name));
 
   if (nextPptx) {
     pendingImportPptxFile = nextPptx;
-  }
-  if (nextPdf) {
-    pendingImportPdfFile = nextPdf;
   }
 
   syncPendingImportSelection();
@@ -374,7 +388,6 @@ function queueImportFiles(fileList) {
 
 function resetSourcePptxSession() {
   sourcePptxBytes = null;
-  sourcePdfFile = null;
   nativePreviewBundlePromise = null;
   nativePreviewBundleResult = null;
   state.nativePreviewTasks = {
@@ -397,14 +410,10 @@ function resetSourcePptxSession() {
   };
   if (preparedVisualSource?.kind === "native") {
     revokeNativePreviewSource(preparedVisualSource);
-  } else if (preparedVisualSource?.kind === "pdf") {
-    revokePdfPreviewSource(preparedVisualSource);
   }
   nativePreviewRangeSourceCache.forEach((source) => {
     if (source?.kind === "native") {
       revokeNativePreviewSource(source);
-    } else if (source?.kind === "pdf") {
-      revokePdfPreviewSource(source);
     }
   });
   nativePreviewRangeSourceCache = new Map();
@@ -744,8 +753,66 @@ async function ensurePreviewAudioContext() {
   return previewAudioContext;
 }
 
+function getEffectiveTtsProvider(project) {
+  const override = String(project?.ttsProvider || "").trim().toLowerCase();
+  if (override === "qwen" || override === "edge" || override === "custom") {
+    return override;
+  }
+  const globalProvider = String(state.aiSettings?.ttsProvider || "qwen").trim().toLowerCase();
+  return globalProvider === "edge" || globalProvider === "custom" ? globalProvider : "qwen";
+}
+
+function getTtsProviderDisplayLabel(providerId) {
+  if (providerId === "edge") return "Edge 免费";
+  if (providerId === "custom") return "自定义 TTS";
+  return "千问";
+}
+
+function getEdgeVoiceDisplayLabel(edgeVoiceId) {
+  const effective = String(edgeVoiceId || state.aiSettings?.edgeTtsVoice || "zh-CN-XiaoxiaoNeural").trim();
+  const matched = EDGE_TTS_VOICES.find((item) => item.id === effective);
+  return matched ? matched.name : effective;
+}
+
+function getEffectiveVoiceSummary(project) {
+  const providerId = getEffectiveTtsProvider(project);
+  if (providerId === "edge") {
+    return `Edge 免费 · ${getEdgeVoiceDisplayLabel(project?.edgeVoice)}`;
+  }
+  if (providerId === "custom") {
+    const voice = String(project?.customTtsVoice || state.aiSettings?.customTtsVoice || "默认音色").trim();
+    return `自定义 TTS · ${voice}`;
+  }
+  const voice = getVoicePreset(project?.voiceId);
+  return `千问 · ${voice?.name ?? "未选择"} · ${getQwenFixedVoiceLabel(project?.qwenFixedVoice)}`;
+}
+
+async function loadPublicAiSettings() {
+  try {
+    const response = await fetch("/api/settings", { cache: "no-store" });
+    if (!response.ok) return;
+    const payload = await response.json().catch(() => null);
+    if (payload && typeof payload === "object") {
+      state.aiSettings = {
+        ...state.aiSettings,
+        ...payload,
+      };
+      render();
+    }
+  } catch {
+    // ignore startup settings load failures
+  }
+}
+
 function getSlideAudioSignature(project, slide) {
-  return `${project?.voiceId || ""}::${project?.qwenFixedVoice || ""}::${slide?.id || ""}::${String(slide?.narration || "").trim()}`;
+  const providerId = getEffectiveTtsProvider(project);
+  const voiceKey =
+    providerId === "edge"
+      ? String(project?.edgeVoice || state.aiSettings?.edgeTtsVoice || "")
+      : providerId === "custom"
+        ? `${state.aiSettings?.customTtsBaseUrl || ""}:${state.aiSettings?.customTtsModel || ""}:${project?.customTtsVoice || state.aiSettings?.customTtsVoice || ""}`
+        : `${project?.voiceId || ""}:${project?.qwenFixedVoice || ""}`;
+  return `${providerId}::${voiceKey}::${project?.sentencePauseMs ?? 250}::${project?.slidePauseMs ?? 450}::${slide?.id || ""}::${String(slide?.narration || "").trim()}`;
 }
 
 function getPreviewElapsedSec() {
@@ -1244,20 +1311,6 @@ function syncPreviewSourceFromManifest(manifest, options = {}) {
   }
 }
 
-function buildUploadedPdfManifest(file, slideCount, pageCount) {
-  const pageMismatch = Number(pageCount) !== Number(slideCount);
-  const warnings = pageMismatch ? [`当前 PDF 共 ${pageCount} 页，与 PPT 的 ${slideCount} 页不一致，请重新导出对应 PDF。`] : [];
-  return {
-    engine: "uploaded-pdf",
-    engineLabel: "用户上传 PDF 原稿",
-    fidelity: "source-pdf",
-    approximate: false,
-    fallbackLabel: "",
-    warnings,
-    sourceFileName: file?.name || "",
-  };
-}
-
 function getContentTrackLabel(project) {
   return project?.contentTrack?.label || "原始 PPTX XML";
 }
@@ -1330,15 +1383,14 @@ function renderTrackOverviewCard(project, options = {}) {
     <div class="${wrapperClass}">
       <div class="panel-head is-tight">
         <div>
-          <p class="section-label">双轨导入</p>
-          <strong>PDF 管画面，PPTX 管口播稿</strong>
+          <p class="section-label">PPTX 导入</p>
+          <strong>PPTX 画面与口播稿来源</strong>
         </div>
         <div class="track-source-actions">
           <button class="mini-button" type="button" data-action="open-ppt-upload">导入 PPT</button>
-          <button class="mini-button" type="button" data-action="open-pdf-upload">导入 PDF</button>
         </div>
       </div>
-      <p>视频页面优先使用 PDF 固化排版，口播稿和讲稿润色始终只基于 PPTX 提取内容。</p>
+      <p>视频页面由服务端基于 PPTX 自动生成原页快照，口播稿和讲稿润色均基于 PPTX 提取内容。</p>
       <div class="track-source-grid">
         <article class="track-source-item">
           <span class="track-source-label">口播稿来源</span>
@@ -1387,10 +1439,6 @@ function buildSourceIndicesForPreparedSource(preparedSource, requestedIndices) {
 }
 
 async function getPreparedRangeVisualSource(project, requestedIndices) {
-  if (sourcePdfFile) {
-    return getPreparedVisualSource({ project });
-  }
-
   if (!supportsQuickLookLeadPreview()) {
     return null;
   }
@@ -1427,11 +1475,7 @@ async function getPreparedRangeVisualSource(project, requestedIndices) {
           message: normalizedIndices[0] === 0 ? "首屏高保真已就绪" : `当前页高保真已就绪（${formatTaskSlideLabel(normalizedIndices)}）`,
         });
         render();
-        const preparedSource = manifest?.pdfUrl
-          ? await preparePdfPreviewSource(manifest)
-          : manifest?.htmlUrl
-            ? await prepareNativePreviewSource(manifest)
-            : null;
+        const preparedSource = manifest?.htmlUrl ? await prepareNativePreviewSource(manifest) : null;
 
         if (!preparedSource) {
           throw new Error("指定页码范围没有生成可用的原生预览。");
@@ -1462,16 +1506,6 @@ async function getPreparedVisualSource(options = {}) {
     return preparedVisualSource;
   }
 
-  if (sourcePdfFile) {
-    if (!preparedVisualSourcePromise) {
-      preparedVisualSourcePromise = preparePdfPreviewFile(sourcePdfFile, {
-        totalSlideCount: project?.slides?.length || 0,
-      });
-    }
-    preparedVisualSource = await preparedVisualSourcePromise;
-    return preparedVisualSource;
-  }
-
   if (!sourcePptxBytes) {
     throw new Error("当前会话里没有可用的 PPT 源文件，请重新导入后再继续生成原页画面。");
   }
@@ -1498,10 +1532,6 @@ async function getPreparedVisualSource(options = {}) {
       if (nativePreviewBundlePromise) {
         try {
           const nativePreviewBundle = nativePreviewBundleResult || (await nativePreviewBundlePromise);
-          if (nativePreviewBundle?.pdfUrl) {
-            return preparePdfPreviewSource(nativePreviewBundle);
-          }
-
           if (nativePreviewBundle?.htmlUrl) {
             return prepareNativePreviewSource(nativePreviewBundle);
           }
@@ -1568,11 +1598,7 @@ async function ensureSlideSnapshots(indices, options = {}) {
   }
 
   const snapshotFactory =
-    preparedSource.kind === "native"
-      ? createNativePreviewSnapshots
-      : preparedSource.kind === "pdf"
-        ? createPdfPreviewSnapshots
-        : createSlideVisualSnapshots;
+    preparedSource.kind === "native" ? createNativePreviewSnapshots : createSlideVisualSnapshots;
   const sourceIndices = buildSourceIndicesForPreparedSource(preparedSource, missingIndices);
 
   if (sourceIndices.length === 0) {
@@ -1727,6 +1753,9 @@ function getNarrationProviderLabel(slide) {
   }
   if (slide.narrationProvider === "qwen") {
     return "Qwen";
+  }
+  if (slide.narrationProvider === "qwen-vl") {
+    return "Qwen-VL 看图写稿";
   }
   if (slide.narrationSource === "template") {
     return "本地模板";
@@ -1990,14 +2019,25 @@ async function requestNarrationRefinement(project, slides) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
+      projectId: project.id,
       projectTitle: project.title,
       voiceId: project.voiceId,
+      templateId: project.narrationTemplate || "training",
+      lengthMode: project.narrationLength || "standard",
+      customPrompt: project.narrationCustomPrompt || "",
+      visionScriptEnabled: Boolean(project.visionScriptEnabled),
+      visionMinTextLength: Number.isFinite(Number(project.visionMinTextLength))
+        ? Number(project.visionMinTextLength)
+        : Number(state.aiSettings?.visionMinTextLength || 30),
       slides: slides.map((slide) => {
         const slideIndex = project.slides.findIndex((item) => item.id === slide.id);
-        return serializeSlideForNarrationRefinement(slide, {
-          previousTitle: slideIndex > 0 ? project.slides[slideIndex - 1]?.title : "",
-          nextTitle: slideIndex >= 0 ? project.slides[slideIndex + 1]?.title : "",
-        });
+        return {
+          ...serializeSlideForNarrationRefinement(slide, {
+            previousTitle: slideIndex > 0 ? project.slides[slideIndex - 1]?.title : "",
+            nextTitle: slideIndex >= 0 ? project.slides[slideIndex + 1]?.title : "",
+          }),
+          slideIndex: slideIndex >= 0 ? slideIndex : Math.max(0, (Number(slide.index) || 1) - 1),
+        };
       }),
     }),
   });
@@ -2017,8 +2057,12 @@ async function requestNarrationReview(project) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
+      projectId: project.id,
       projectTitle: project.title,
       voiceId: project.voiceId,
+      templateId: project.narrationTemplate || "training",
+      lengthMode: project.narrationLength || "standard",
+      customPrompt: project.narrationCustomPrompt || "",
       slides: project.slides.map((slide, index) =>
         serializeSlideForNarrationReview(slide, {
           previousTitle: index > 0 ? project.slides[index - 1]?.title : "",
@@ -2078,6 +2122,8 @@ async function refineNarrationWithApi(options = {}) {
     let reviewSummary = "";
     let reviewRevisedCount = 0;
     let duplicateOpeningGroups = 0;
+    let visionSlideCount = 0;
+    const slideProviderById = new Map();
     const batches = [];
 
     for (let index = 0; index < candidateSlides.length; index += NARRATION_BATCH_SIZE) {
@@ -2090,12 +2136,16 @@ async function refineNarrationWithApi(options = {}) {
       state.busyMessage =
         scope === "slide"
           ? "正在调用大模型润色当前页口播稿..."
-          : `正在调用大模型润色口播稿（${processedCount + 1}-${Math.min(processedCount + currentBatch.length, candidateSlides.length)}/${candidateSlides.length}）...`;
+          : `正在并发调用大模型润色口播稿（${processedCount + 1}-${Math.min(processedCount + currentBatch.length, candidateSlides.length)}/${candidateSlides.length}）...`;
       render();
 
       const payload = await requestNarrationRefinement(project, currentBatch);
+      visionSlideCount += Number(payload.visionCount || 0);
       (Array.isArray(payload.slides) ? payload.slides : []).forEach((slide) => {
         narrationById.set(slide.id, slide.narration);
+        if (slide.provider) {
+          slideProviderById.set(slide.id, slide.provider);
+        }
       });
       providerLabel = providerLabel || payload.providerLabel || "大模型";
       fallbackLabel = fallbackLabel || payload.fallbackLabel || "";
@@ -2106,7 +2156,7 @@ async function refineNarrationWithApi(options = {}) {
           const narration = narrationById.get(slide.id);
           if (narration) {
             markAiNarration(slide, narration, {
-              provider: finalProvider,
+              provider: slideProviderById.get(slide.id) || finalProvider,
             });
           }
         });
@@ -2168,10 +2218,13 @@ async function refineNarrationWithApi(options = {}) {
               : "；整套审校已完成，未发现需要统一修订的页面"
         : "";
 
+    const visionSuffix =
+      visionSlideCount > 0 ? `，其中 ${visionSlideCount} 页图文页由视觉模型看图生成` : "";
+
     state.busy = false;
     state.busyMessage = "";
     render();
-    setNotice(`已使用 ${providerLabel} 润色${scopeLabel}${fallbackSuffix}${skipLockedSuffix}${reviewSuffix}。`);
+    setNotice(`已使用 ${providerLabel} 润色${scopeLabel}${fallbackSuffix}${visionSuffix}${skipLockedSuffix}${reviewSuffix}。`);
     return true;
   } catch (error) {
     state.busy = false;
@@ -2244,20 +2297,14 @@ function updateProject(mutator, options = {}) {
 }
 
 async function importSelectedSources() {
-  if (!(pendingImportPptxFile instanceof File) && pendingImportPdfFile instanceof File && getProject()) {
-    await replaceCurrentProjectVisualSourceWithPdf(pendingImportPdfFile);
-    return;
-  }
-
   if (!(pendingImportPptxFile instanceof File)) {
-    state.error = "请先选择一份 .pptx 文件作为内容来源。";
+    state.error = "请先选择一份 .pptx 文件。";
     render();
     return;
   }
 
   await importProjectFiles({
     pptxFile: pendingImportPptxFile,
-    pdfFile: pendingImportPdfFile,
   });
 }
 
@@ -2313,109 +2360,7 @@ function applyServerRenderedSnapshots(project, serverResult) {
   return renderedSnapshots.length;
 }
 
-async function replaceCurrentProjectVisualSourceWithPdf(pdfFile) {
-  const project = getProject();
-  if (!project || !(pdfFile instanceof File)) {
-    return;
-  }
-
-  const preservedPptxBytes = sourcePptxBytes;
-  let preparedPdfSource = null;
-
-  state.busy = true;
-  state.busyMessage = "正在通过服务端直出 PDF 视频画面...";
-  state.error = "";
-  render();
-
-  try {
-    let serverRendered = null;
-    try {
-      serverRendered = await requestServerPdfSnapshots(project.id, pdfFile);
-    } catch (serverError) {
-      if (serverError?.code !== "PDFTOPPM_MISSING" && serverError?.statusCode !== 501) {
-        console.warn("Server PDF snapshot rendering failed, falling back to browser pdfjs", serverError);
-      }
-      serverRendered = null;
-    }
-
-    if (serverRendered) {
-      if (Number(serverRendered.pageCount) !== project.slides.length) {
-        throw new Error(`PDF 页数（${serverRendered.pageCount}）与 PPT 页数（${project.slides.length}）不一致，请重新导出对应 PDF。`);
-      }
-
-      stopPreview(false);
-      clearPreviewAudioCache();
-      resetSourcePptxSession();
-      sourcePptxBytes = preservedPptxBytes;
-      sourcePdfFile = pdfFile;
-      applyServerRenderedSnapshots(project, serverRendered);
-      clearPendingImportSelection();
-      setNotice(`已由服务端直出 ${project.slides.length} 页 PDF 高清画面，导出时免上传。`);
-      return;
-    }
-
-    state.busyMessage = "服务端暂未安装 pdftoppm，正在降级为浏览器 PDF 渲染...";
-    render();
-    preparedPdfSource = await preparePdfPreviewFile(pdfFile, {
-      totalSlideCount: project.slides.length,
-    });
-
-    if (preparedPdfSource.pageCount !== project.slides.length) {
-      throw new Error(`PDF 页数（${preparedPdfSource.pageCount}）与 PPT 页数（${project.slides.length}）不一致，请重新导出对应 PDF。`);
-    }
-
-    stopPreview(false);
-    clearPreviewAudioCache();
-    resetSourcePptxSession();
-    sourcePptxBytes = preservedPptxBytes;
-    clearSlideSnapshots();
-    if (supportsProjectLibrary()) {
-      await clearDraftProjectAssets().catch((error) => console.warn("Failed to clear previous draft snapshots", error));
-    }
-
-    sourcePdfFile = pdfFile;
-    preparedVisualSource = preparedPdfSource;
-    preparedVisualSourcePromise = Promise.resolve(preparedPdfSource);
-    nativePreviewBundleResult = buildUploadedPdfManifest(pdfFile, project.slides.length, preparedPdfSource.pageCount);
-    updateNativePreviewTask("lead", {
-      status: "ready",
-      message: "首屏高保真已就绪（来自上传 PDF 降级渲染）",
-    });
-    updateNativePreviewTask("full", {
-      status: "ready",
-      message: `整份 PDF 原页已就绪（${preparedPdfSource.pageCount}/${project.slides.length}）`,
-    });
-    syncPreviewSourceFromManifest(nativePreviewBundleResult, {
-      project,
-    });
-
-    const leadIndices = Array.from({ length: Math.min(SNAPSHOT_IMPORT_LEAD_COUNT, project.slides.length) }, (_, index) => index);
-    await ensureSlideSnapshots(leadIndices, {
-      project,
-      projectId: project.id,
-      taskToken: snapshotTaskToken,
-      background: true,
-      renderImmediately: true,
-      message: `正在准备 PDF 原页画面（${Math.min(getSnapshotCount(project), leadIndices.length)}/${project.slides.length}）`,
-      yieldEvery: 1,
-    });
-    void startBackgroundSnapshotGeneration(project);
-    clearPendingImportSelection();
-    setNotice(`已使用上传的 PDF 重建 ${project.slides.length} 页视频画面。`);
-  } catch (error) {
-    if (preparedPdfSource) {
-      revokePdfPreviewSource(preparedPdfSource);
-    }
-    state.error = error instanceof Error ? error.message : "PDF 画面源替换失败。";
-    render();
-  } finally {
-    state.busy = false;
-    state.busyMessage = "";
-    render();
-  }
-}
-
-async function importProjectFiles({ pptxFile, pdfFile = null }) {
+async function importProjectFiles({ pptxFile }) {
   stopPreview(false);
   clearPreviewAudioCache();
   resetSourcePptxSession();
@@ -2424,9 +2369,7 @@ async function importProjectFiles({ pptxFile, pdfFile = null }) {
     await clearDraftProjectAssets().catch((error) => console.warn("Failed to clear previous draft snapshots", error));
   }
   state.busy = true;
-  state.busyMessage = pdfFile
-    ? "正在执行双轨导入：提取 PPT 内容轨，并接入你上传的 PDF 画面轨..."
-    : "正在执行双轨导入：解析内容轨并准备画面轨...";
+  state.busyMessage = "正在导入 PPTX：解析讲稿内容并准备画面...";
   state.error = "";
   render();
 
@@ -2434,11 +2377,10 @@ async function importProjectFiles({ pptxFile, pdfFile = null }) {
     const importToken = snapshotTaskToken;
     const bytes = new Uint8Array(await pptxFile.arrayBuffer());
     sourcePptxBytes = bytes;
-    sourcePdfFile = pdfFile instanceof File ? pdfFile : null;
     const deck = parsePptxBytes(bytes, { fileName: pptxFile.name });
     const project = buildProjectFromDeck(deck, {
       sourceFileName: pptxFile.name,
-      visualSourceFileName: sourcePdfFile?.name || pptxFile.name,
+      visualSourceFileName: pptxFile.name,
     });
     state.project = project;
     state.selectedSlideIndex = 0;
@@ -2450,146 +2392,73 @@ async function importProjectFiles({ pptxFile, pdfFile = null }) {
 
     let usedServerSnapshots = false;
 
-    if (sourcePdfFile) {
-      let serverPdfResult = null;
-      try {
-        state.busyMessage = "正在通过服务端直出 PDF 1080p 页图...";
-        render();
-        serverPdfResult = await requestServerPdfSnapshots(project.id, sourcePdfFile);
-      } catch (serverError) {
-        if (serverError?.code !== "PDFTOPPM_MISSING" && serverError?.statusCode !== 501) {
-          console.warn("Server PDF snapshot rendering failed, falling back to browser pdfjs", serverError);
-        }
-        serverPdfResult = null;
+    let serverPptxResult = null;
+    let fallbackManifestFromServer = null;
+    try {
+      state.busyMessage = "正在由服务端直出 PPTX 1080p 页图（免浏览器转图）...";
+      render();
+      serverPptxResult = await requestServerPptxSnapshots(project.id, pptxFile.name, bytes);
+    } catch (serverError) {
+      if (serverError?.manifest?.htmlUrl) {
+        fallbackManifestFromServer = serverError.manifest;
       }
+      console.warn("Server PPTX direct snapshots unavailable, falling back to preview bundle", serverError);
+    }
 
-      if (importToken !== snapshotTaskToken) {
-        return;
-      }
+    if (importToken !== snapshotTaskToken) {
+      return;
+    }
 
-      if (serverPdfResult) {
-        if (Number(serverPdfResult.pageCount) !== project.slides.length) {
-          const mismatchMessage = `PDF 页数（${serverPdfResult.pageCount}）与 PPT 页数（${project.slides.length}）不一致，请重新导出对应 PDF。`;
-          sourcePdfFile = null;
-          project.visualSourceFileName = project.sourceFileName;
-          syncProjectVisualTrack(project, buildPendingVisualTrack({ sourceFileName: project.sourceFileName }));
-          throw new Error(mismatchMessage);
-        }
-
-        applyServerRenderedSnapshots(project, serverPdfResult);
-        usedServerSnapshots = true;
-        render();
-      } else {
-        let pdfSource = null;
-        try {
-          pdfSource = await preparePdfPreviewFile(sourcePdfFile, {
-            totalSlideCount: project.slides.length,
-          });
-        } catch (error) {
-          sourcePdfFile = null;
-          project.visualSourceFileName = project.sourceFileName;
-          syncProjectVisualTrack(project, buildPendingVisualTrack({ sourceFileName: project.sourceFileName }));
-          throw error;
-        }
-        if (importToken !== snapshotTaskToken) {
-          revokePdfPreviewSource(pdfSource);
-          return;
-        }
-
-        if (pdfSource.pageCount !== project.slides.length) {
-          const mismatchMessage = `PDF 页数（${pdfSource.pageCount}）与 PPT 页数（${project.slides.length}）不一致，请重新导出对应 PDF。`;
-          revokePdfPreviewSource(pdfSource);
-          sourcePdfFile = null;
-          project.visualSourceFileName = project.sourceFileName;
-          syncProjectVisualTrack(project, buildPendingVisualTrack({ sourceFileName: project.sourceFileName }));
-          throw new Error(mismatchMessage);
-        }
-
-        preparedVisualSource = pdfSource;
-        preparedVisualSourcePromise = Promise.resolve(pdfSource);
-        nativePreviewBundleResult = buildUploadedPdfManifest(sourcePdfFile, project.slides.length, pdfSource.pageCount);
-        updateNativePreviewTask("lead", {
-          status: "ready",
-          message: "首屏高保真已就绪（来自上传 PDF 降级渲染）",
-        });
-        updateNativePreviewTask("full", {
-          status: "ready",
-          message: `整份 PDF 原页已就绪（${pdfSource.pageCount}/${project.slides.length}）`,
-        });
-        syncPreviewSourceFromManifest(nativePreviewBundleResult, {
-          project,
-        });
-        render();
-      }
+    if (serverPptxResult && Array.isArray(serverPptxResult.snapshots) && serverPptxResult.snapshots.length > 0) {
+      applyServerRenderedSnapshots(project, serverPptxResult);
+      usedServerSnapshots = true;
+      render();
     } else {
-      let serverPptxResult = null;
-      let fallbackManifestFromServer = null;
-      try {
-        state.busyMessage = "正在由服务端直出 PPTX 1080p 页图（免浏览器转图）...";
-        render();
-        serverPptxResult = await requestServerPptxSnapshots(project.id, pptxFile.name, bytes);
-      } catch (serverError) {
-        if (serverError?.manifest?.pdfUrl) {
-          fallbackManifestFromServer = serverError.manifest;
-        }
-        console.warn("Server PPTX direct snapshots unavailable, falling back to preview bundle / pdfjs", serverError);
-      }
-
-      if (importToken !== snapshotTaskToken) {
-        return;
-      }
-
-      if (serverPptxResult && Array.isArray(serverPptxResult.snapshots) && serverPptxResult.snapshots.length > 0) {
-        applyServerRenderedSnapshots(project, serverPptxResult);
-        usedServerSnapshots = true;
-        render();
-      } else {
-        nativePreviewBundlePromise = (
-          fallbackManifestFromServer
-            ? Promise.resolve(fallbackManifestFromServer)
-            : requestNativePreviewBundle(pptxFile.name, bytes)
-        )
-          .then((manifest) => {
-            if (importToken !== snapshotTaskToken) {
-              return manifest;
-            }
-
-            nativePreviewBundleResult = manifest;
-            syncPreviewSourceFromManifest(manifest, {
-              project: getProject(),
-            });
-            updateNativePreviewTask("full", {
-              status: "ready",
-              message: "整份高保真已就绪（浏览器 PDF 降级渲染）",
-            });
-            render();
+      nativePreviewBundlePromise = (
+        fallbackManifestFromServer
+          ? Promise.resolve(fallbackManifestFromServer)
+          : requestNativePreviewBundle(pptxFile.name, bytes)
+      )
+        .then((manifest) => {
+          if (importToken !== snapshotTaskToken) {
             return manifest;
-          })
-          .catch((error) => {
-            console.warn("Native preview generation unavailable, falling back to browser visuals", error);
-            if (importToken === snapshotTaskToken) {
-              updateNativePreviewTask("full", {
-                status: "error",
-                message: error instanceof Error ? `整份高保真生成失败：${error.message}` : "整份高保真生成失败",
-              });
-              markProjectVisualTrackError(getProject(), error instanceof Error ? error.message : "整份高保真生成失败");
-              state.previewSource = {
-                engine: "browser-fallback",
-                label: "浏览器近似重建",
-                fidelity: "low",
-                approximate: true,
-                fallbackLabel: "",
-                warnings: ["当前没有可用的独立渲染引擎，复杂 PPT 页面可能出现跑版。"],
-              };
-              render();
-            }
-            return null;
+          }
+
+          nativePreviewBundleResult = manifest;
+          syncPreviewSourceFromManifest(manifest, {
+            project: getProject(),
           });
-        updateNativePreviewTask("full", {
-          status: "running",
-          message: "整份后台生成中",
+          updateNativePreviewTask("full", {
+            status: "ready",
+            message: "整份高保真已就绪",
+          });
+          render();
+          return manifest;
+        })
+        .catch((error) => {
+          console.warn("Native preview generation unavailable, falling back to browser visuals", error);
+          if (importToken === snapshotTaskToken) {
+            updateNativePreviewTask("full", {
+              status: "error",
+              message: error instanceof Error ? `整份高保真生成失败：${error.message}` : "整份高保真生成失败",
+            });
+            markProjectVisualTrackError(getProject(), error instanceof Error ? error.message : "整份高保真生成失败");
+            state.previewSource = {
+              engine: "browser-fallback",
+              label: "浏览器近似重建",
+              fidelity: "low",
+              approximate: true,
+              fallbackLabel: "",
+              warnings: ["当前没有可用的独立渲染引擎，复杂 PPT 页面可能出现跑版。"],
+            };
+            render();
+          }
+          return null;
         });
-      }
+      updateNativePreviewTask("full", {
+        status: "running",
+        message: "整份后台生成中",
+      });
     }
 
     if (!usedServerSnapshots) {
@@ -2611,9 +2480,7 @@ async function importProjectFiles({ pptxFile, pdfFile = null }) {
     setNotice(
       usedServerSnapshots
         ? `已导入 ${project.slides.length} 页 PPT，并由服务端直出全部 1080p 页图（导出时无需重复上传）。`
-        : sourcePdfFile
-          ? `已导入 ${project.slides.length} 页 PPT，并已使用你上传的 PDF 作为视频画面来源。导入后不会自动调用 AI 润色。`
-          : `已导入 ${project.slides.length} 页 PPT。导入后不会自动调用 AI 润色，你可以在需要时手动点“优化当前页”或“润色整套”。`,
+        : `已导入 ${project.slides.length} 页 PPT。导入后不会自动调用 AI 润色，你可以在需要时手动点“优化当前页”或“润色整套”。`,
     );
 
     void nativePreviewBundlePromise?.then((manifest) => {
@@ -2621,16 +2488,9 @@ async function importProjectFiles({ pptxFile, pdfFile = null }) {
         return;
       }
 
-      if (manifest.engine === "libreoffice-pdf") {
-        setNotice(
-          `已导入 ${project.slides.length} 页 PPT。当前使用 ${manifest.engineLabel}，后续页图会按 PDF 固化排版生成，更适合独立运行时保证页面不跑版。`,
-        );
-        return;
-      }
-
       if (manifest.approximate) {
         setNotice(
-          `已导入 ${project.slides.length} 页 PPT。当前仅检测到 ${manifest.engineLabel}，复杂 WPS 版式仍可能存在偏差。独立运行版建议内置 LibreOffice 渲染内核，再由 PDF 生成页图。`,
+          `已导入 ${project.slides.length} 页 PPT。当前仅检测到 ${manifest.engineLabel}，复杂 WPS 版式仍可能存在偏差。建议在服务端启用 LibreOffice 与 pdftoppm 直出高清页图。`,
         );
       }
     });
@@ -2980,29 +2840,187 @@ function handleDroppedSourceFiles(fileList) {
   }
 
   const hasPptx = files.some((file) => /\.pptx$/i.test(file.name));
-  const hasPdf = files.some((file) => /\.pdf$/i.test(file.name));
 
-  if (!hasPptx && !hasPdf) {
-    state.error = "请拖入 .pptx，或者同时拖入 .pptx + .pdf。";
+  if (!hasPptx) {
+    state.error = "请拖入 .pptx 文件。";
     render();
     return;
   }
 
   queueImportFiles(files);
-  if (hasPptx && pendingImportPptxFile) {
+  if (pendingImportPptxFile) {
     void importSelectedSources();
   }
 }
 
 function getProjectMetrics(project) {
   const totalDuration = project.slides.reduce((sum, slide) => sum + slide.durationSec, 0);
-  const voice = getVoicePreset(project.voiceId);
-  const fixedQwenVoiceLabel = getQwenFixedVoiceLabel(project.qwenFixedVoice);
 
   return {
     totalDuration,
-    voiceName: `${voice?.name ?? "未选择"} · ${fixedQwenVoiceLabel}`,
+    voiceName: getEffectiveVoiceSummary(project),
   };
+}
+
+async function refreshRenderQueue(options = {}) {
+  const silent = options.silent === true;
+  if (!silent) {
+    state.renderQueue.loading = true;
+    state.renderQueue.error = "";
+    render();
+  }
+
+  try {
+    const prevJobs = state.renderQueue.jobs;
+    const prevActiveCount = prevJobs.filter((j) => j.status === "queued" || j.status === "running").length;
+    const jobs = await listServerRenderJobs();
+    state.renderQueue.jobs = jobs;
+    state.renderQueue.loading = false;
+    state.renderQueue.error = "";
+
+    const activeCount = jobs.filter((j) => j.status === "queued" || j.status === "running").length;
+    if (prevActiveCount > 0 && activeCount < prevActiveCount) {
+      void refreshExportFiles({ silent: true });
+      void refreshCompletedLibrary({ silent: true });
+    }
+
+    if (activeCount > 0) {
+      if (renderQueuePollTimerId === null) {
+        renderQueuePollTimerId = window.setInterval(() => {
+          void refreshRenderQueue({ silent: true });
+        }, 2000);
+      }
+    } else if (renderQueuePollTimerId !== null) {
+      window.clearInterval(renderQueuePollTimerId);
+      renderQueuePollTimerId = null;
+    }
+    render();
+  } catch (error) {
+    state.renderQueue.loading = false;
+    state.renderQueue.error = error instanceof Error ? error.message : "渲染队列状态读取失败。";
+    if (!silent) {
+      render();
+    }
+  }
+}
+
+function toggleLibraryBatchSelection(projectId, checked) {
+  const id = String(projectId || "").trim();
+  if (!id) return;
+  const selected = new Set(state.library.selectedIds || []);
+  if (checked) {
+    selected.add(id);
+  } else {
+    selected.delete(id);
+  }
+  state.library.selectedIds = Array.from(selected);
+  render();
+}
+
+function toggleSelectAllLibraryProjects() {
+  const allIds = state.library.items.map((item) => item.id).filter(Boolean);
+  const selected = new Set(state.library.selectedIds || []);
+  const allSelected = allIds.length > 0 && allIds.every((id) => selected.has(id));
+  state.library.selectedIds = allSelected ? [] : allIds;
+  render();
+}
+
+async function startBatchVideoGeneration() {
+  const availableIds = new Set(state.library.items.map((item) => item.id));
+  const targetIds = (state.library.selectedIds || []).filter((id) => availableIds.has(id));
+  if (targetIds.length === 0) {
+    setNotice("请先在项目库中勾选至少一个项目。");
+    return;
+  }
+
+  state.library.batchSubmitting = true;
+  state.error = "";
+  render();
+
+  try {
+    const { submitted, failed } = await submitBatchProjectRenderJobs(targetIds);
+    state.library.selectedIds = [];
+    await refreshRenderQueue({ silent: true });
+    if (failed.length > 0) {
+      state.error = `部分项目提交失败（${failed.length} 项）：${failed.map((f) => `${f.projectId}: ${f.error}`).join("；")}`;
+    }
+    if (submitted.length > 0) {
+      setNotice(`已提交 ${submitted.length} 个项目进入服务端渲染队列，将按顺序自动串行合成。`);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : "批量提交渲染任务失败。";
+  } finally {
+    state.library.batchSubmitting = false;
+    render();
+  }
+}
+
+function renderRenderQueueCard() {
+  const jobs = state.renderQueue.jobs || [];
+  if (jobs.length === 0 && !state.renderQueue.loading && !state.renderQueue.error) {
+    return "";
+  }
+
+  const statusMeta = {
+    queued: { label: "排队中", cls: "queue-badge-queued" },
+    running: { label: "合成中", cls: "queue-badge-running" },
+    done: { label: "已完成", cls: "queue-badge-done" },
+    error: { label: "失败", cls: "queue-badge-error" },
+  };
+
+  const bodyMarkup = state.renderQueue.loading
+    ? `<p>正在读取渲染任务队列...</p>`
+    : state.renderQueue.error
+      ? `<p>${escapeHtml(state.renderQueue.error)}</p>`
+      : `
+        <div class="library-list">
+          ${jobs
+            .slice(0, 12)
+            .map((job) => {
+              const meta = statusMeta[job.status] || { label: job.status || "未知", cls: "" };
+              const badgeText =
+                job.status === "queued" && Number(job.queuePosition) > 0
+                  ? `${meta.label} #${job.queuePosition}`
+                  : meta.label;
+              const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress || 0))));
+              const downloadUrl =
+                job.status === "done" && job.result?.fileName
+                  ? job.result.downloadUrl || buildExportDownloadUrl(job.result.fileName)
+                  : "";
+              return `
+                <article class="library-item queue-job-item">
+                  <div class="library-item-head">
+                    <strong>${escapeHtml(job.title || job.fileName || job.projectId || job.jobId.slice(0, 8))}</strong>
+                    <span class="library-badge ${meta.cls}">${escapeHtml(badgeText)} · ${pct}%</span>
+                  </div>
+                  <p class="library-item-meta">${escapeHtml(job.error || job.message || "等待处理")}</p>
+                  <div class="playback-track playback-track-compact">
+                    <div class="playback-fill" style="width:${pct}%"></div>
+                  </div>
+                  ${
+                    downloadUrl
+                      ? `<div class="library-item-actions"><a class="mini-button mini-button-accent export-download-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(job.result.fileName)}">下载 MP4</a></div>`
+                      : ""
+                  }
+                </article>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+
+  return `
+    <div class="status-card library-card render-queue-card">
+      <div class="panel-head is-tight">
+        <div>
+          <p class="section-label">渲染队列状态</p>
+          <strong>串行队列任务与实时进度</strong>
+        </div>
+        <button class="mini-button" type="button" data-action="refresh-render-queue">刷新</button>
+      </div>
+      ${bodyMarkup}
+    </div>
+  `;
 }
 
 function renderExportFilesCard() {
@@ -3056,6 +3074,27 @@ function renderCompletedLibrary(currentProject = getProject()) {
   const items = state.library.items;
   const currentLibraryId = currentProject?.libraryEntryId || "";
   const availableExportNames = new Set(state.exports.items.map((item) => item.fileName));
+  const selectedIdSet = new Set(state.library.selectedIds || []);
+  const selectedCount = items.filter((item) => selectedIdSet.has(item.id)).length;
+  const allSelected = items.length > 0 && selectedCount === items.length;
+
+  const batchBarMarkup =
+    items.length > 0
+      ? `
+        <div class="library-batch-bar">
+          <button class="mini-button" type="button" data-action="toggle-select-all-library">${
+            allSelected ? "取消全选" : "全选"
+          }</button>
+          <button class="mini-button mini-button-accent" type="button" data-action="batch-generate-videos" ${
+            selectedCount === 0 || state.library.batchSubmitting ? "disabled" : ""
+          }>${
+            state.library.batchSubmitting
+              ? "正在提交队列..."
+              : `批量生成视频${selectedCount > 0 ? ` (${selectedCount})` : ""}`
+          }</button>
+        </div>
+      `
+      : "";
 
   const bodyMarkup = !supportsLibrary
     ? `<p>当前浏览器不支持本地已完成列表。</p>`
@@ -3066,17 +3105,22 @@ function renderCompletedLibrary(currentProject = getProject()) {
         : items.length === 0
           ? `<p>还没有已完成项目。生成视频成功后会自动收录到这里，后续可直接打开微调。</p>`
           : `
+            ${batchBarMarkup}
             <div class="library-list">
               ${items
                 .map((item) => {
                   const isCurrent = item.id === currentLibraryId;
+                  const isChecked = selectedIdSet.has(item.id);
                   const savedAtLabel = item.savedAt ? new Date(item.savedAt).toLocaleString("zh-CN") : "未知时间";
                   const canDownloadVideo = Boolean(item.videoFileName) && (availableExportNames.size === 0 || availableExportNames.has(item.videoFileName));
                   const downloadUrl = item.videoFileName ? buildExportDownloadUrl(item.videoFileName) : "";
                   return `
-                    <article class="library-item ${isCurrent ? "is-current" : ""}">
+                    <article class="library-item ${isCurrent ? "is-current" : ""} ${isChecked ? "is-selected" : ""}">
                       <div class="library-item-head">
-                        <strong>${escapeHtml(item.displayTitle || item.title)}</strong>
+                        <label class="library-select-label">
+                          <input type="checkbox" ${isChecked ? "checked" : ""} data-library-select="${escapeHtml(item.id)}" />
+                          <strong>${escapeHtml(item.displayTitle || item.title)}</strong>
+                        </label>
                         ${isCurrent ? `<span class="library-badge">当前</span>` : ""}
                       </div>
                       <p class="library-item-meta">${item.slideCount} 页 · ${formatDuration(item.totalDurationSec)} · ${escapeHtml(
@@ -3125,7 +3169,6 @@ function renderCompletedLibrary(currentProject = getProject()) {
 function renderImportSelectionCard(options = {}) {
   const compact = options.compact === true;
   const pptxName = state.importSelection.pptxName;
-  const pdfName = state.importSelection.pdfName;
   const ready = Boolean(pptxName);
   const wrapperClass = compact ? "status-card import-card import-card-compact" : "import-card import-card-hero";
 
@@ -3133,40 +3176,33 @@ function renderImportSelectionCard(options = {}) {
     <div class="${wrapperClass}">
       <div class="panel-head is-tight">
         <div>
-          <p class="section-label">双文件导入</p>
-          <strong>推荐用 PPT 提内容，用 PDF 锁定画面</strong>
+          <p class="section-label">导入 PPTX</p>
+          <strong>选择 .pptx 课件开始制作</strong>
         </div>
         ${
-          pptxName || pdfName
+          pptxName
             ? `<button class="mini-button" type="button" data-action="clear-import-selection">清空选择</button>`
             : ""
         }
       </div>
       <div class="import-action-row">
         <button class="ghost-button import-select-button" type="button" data-action="open-ppt-upload">导入 PPT</button>
-        <button class="ghost-button import-select-button" type="button" data-action="open-pdf-upload">导入 PDF</button>
       </div>
-      <p>${compact ? "先选 PPTX；如果你已经用 WPS 导出了 PDF，再额外选上 PDF 作为视频画面来源。" : "如果你已经在 WPS 里把同一份课件导出了 PDF，这里建议成对上传：PPTX 负责内容提取，PDF 负责页面画面。这样最适合避免排版错乱。"}
+      <p>${compact ? "选择新的 .pptx 课件后，将自动解析讲稿并由服务端直出 1080p 原页画面。" : "上传或拖入 .pptx 课件，系统会自动提取每页讲稿素材并由服务端直出 1080p 高清原页画面。"}
       </p>
       <div class="import-card-grid">
-        <div class="upload-card ${compact ? "" : "is-large"}">
+        <div class="upload-card ${compact ? "" : "is-large"}" data-action="open-ppt-upload">
           <span class="upload-icon">${compact ? "PPTX" : "01"}</span>
-          <strong>${pptxName ? "替换 PPTX 内容源" : "选择 .pptx 内容源"}</strong>
-          <span>${pptxName ? escapeHtml(pptxName) : "用于提取标题、正文、备注和口播稿素材。"}</span>
-        </div>
-        <div class="upload-card ${compact ? "" : "is-large"}">
-          <span class="upload-icon">${compact ? "PDF" : "02"}</span>
-          <strong>${pdfName ? "替换 PDF 画面源" : "选择 .pdf 画面源（可选）"}</strong>
-          <span>${pdfName ? escapeHtml(pdfName) : "建议使用 WPS 直接导出的 PDF，页面会优先按 PDF 生成视频画面。"}</span>
+          <strong>${pptxName ? "替换 PPTX 文件" : "选择 .pptx 文件"}</strong>
+          <span>${pptxName ? escapeHtml(pptxName) : "用于提取标题、正文、备注，并生成原页高清画面。"}</span>
         </div>
       </div>
       <div class="import-selection-meta">
-        <span>${pptxName ? `内容轨：${escapeHtml(pptxName)}` : "内容轨：尚未选择 PPTX"}</span>
-        <span>${pdfName ? `画面轨：${escapeHtml(pdfName)}` : "画面轨：未选 PDF 时会回退到内置预览链路"}</span>
+        <span>${pptxName ? `已选择：${escapeHtml(pptxName)}` : "尚未选择 .pptx 文件（支持直接拖拽到页面）"}</span>
       </div>
       <div class="import-selection-actions">
         <button class="primary-button" type="button" data-action="start-import" ${ready ? "" : "disabled"}>
-          ${pdfName ? "导入 PPTX + PDF" : "导入 PPTX"}
+          导入 PPTX
         </button>
       </div>
     </div>
@@ -3218,6 +3254,7 @@ function renderEmptyState() {
           </article>
         </div>
       </section>
+      ${renderRenderQueueCard()}
       ${renderExportFilesCard()}
       ${renderCompletedLibrary(null)}
     </section>
@@ -3315,6 +3352,46 @@ function renderApp() {
     (option) => `
       <option value="${option.id}" ${String(project.qwenFixedVoice || "") === option.id ? "selected" : ""}>
         ${option.name}
+      </option>
+    `,
+  ).join("");
+
+  const effectiveTtsProvider = getEffectiveTtsProvider(project);
+  const globalTtsProviderLabel = getTtsProviderDisplayLabel(state.aiSettings?.ttsProvider || "qwen");
+  const ttsProviderOptions = TTS_PROVIDER_OPTIONS.map((option) => {
+    const label = option.id === "" ? `跟随全局设置（当前：${globalTtsProviderLabel}）` : option.name;
+    return `
+      <option value="${option.id}" ${String(project.ttsProvider || "") === option.id ? "selected" : ""}>
+        ${escapeHtml(label)}
+      </option>
+    `;
+  }).join("");
+
+  const edgeVoiceOptions = [
+    `<option value="" ${!project.edgeVoice ? "selected" : ""}>跟随全局 Edge 音色（${escapeHtml(getEdgeVoiceDisplayLabel(""))}）</option>`,
+    ...EDGE_TTS_VOICES.map(
+      (voice) => `
+        <option value="${voice.id}" ${String(project.edgeVoice || "") === voice.id ? "selected" : ""}>
+          ${escapeHtml(voice.name)} (${voice.id})
+        </option>
+      `,
+    ),
+  ].join("");
+
+  const narrationTemplateOptions = NARRATION_TEMPLATES.map(
+    (item) => `
+      <option value="${item.id}" ${(project.narrationTemplate || "training") === item.id ? "selected" : ""}>
+        ${escapeHtml(item.name)}
+      </option>
+    `,
+  ).join("");
+  const activeNarrationTemplate =
+    NARRATION_TEMPLATES.find((item) => item.id === (project.narrationTemplate || "training")) || NARRATION_TEMPLATES[0];
+
+  const narrationLengthOptions = NARRATION_LENGTH_OPTIONS.map(
+    (item) => `
+      <option value="${item.id}" ${(project.narrationLength || "standard") === item.id ? "selected" : ""}>
+        ${escapeHtml(item.name)}
       </option>
     `,
   ).join("");
@@ -3548,7 +3625,7 @@ function renderApp() {
               <p class="section-label">预览状态</p>
               <strong>${previewStatusLabel}</strong>
             </div>
-            <p>${escapeHtml(getVoicePreset(project.voiceId).name)} · ${escapeHtml(getQwenFixedVoiceLabel(project.qwenFixedVoice))} · ${formatDuration(activePreviewDuration)}</p>
+            <p>${escapeHtml(getEffectiveVoiceSummary(project))} · ${formatDuration(activePreviewDuration)}</p>
           </div>
           <div class="playback-track">
             <div class="playback-fill" data-preview-progress></div>
@@ -3606,14 +3683,80 @@ function renderApp() {
           </label>
 
           <label class="field">
-            <span>声音风格</span>
-            <select data-project-field="voiceId">${voiceOptions}</select>
+            <span>语音引擎（项目级覆盖）</span>
+            <select data-project-field="ttsProvider">${ttsProviderOptions}</select>
+            <small>当前生效：${escapeHtml(getTtsProviderDisplayLabel(effectiveTtsProvider))}</small>
           </label>
 
-          <label class="field">
-            <span>Qwen 固定声音</span>
-            <select data-project-field="qwenFixedVoice">${qwenVoiceOptions}</select>
-          </label>
+          ${
+            effectiveTtsProvider === "qwen"
+              ? `
+                <label class="field">
+                  <span>声音风格</span>
+                  <select data-project-field="voiceId">${voiceOptions}</select>
+                </label>
+
+                <label class="field">
+                  <span>Qwen 固定声音</span>
+                  <select data-project-field="qwenFixedVoice">${qwenVoiceOptions}</select>
+                </label>
+              `
+              : effectiveTtsProvider === "edge"
+                ? `
+                  <label class="field">
+                    <span>Edge 中文音色</span>
+                    <select data-project-field="edgeVoice">${edgeVoiceOptions}</select>
+                    <small>微软 Edge 免费神经语音，无需 API Key；异常时可随时切回千问。</small>
+                  </label>
+                `
+                : `
+                  <label class="field">
+                    <span>自定义引擎音色 ID</span>
+                    <input type="text" value="${escapeHtml(project.customTtsVoice || "")}" placeholder="留空使用全局默认（${escapeHtml(state.aiSettings?.customTtsVoice || "zf_xiaoxiao")}）" data-project-field="customTtsVoice" />
+                    <small>接口地址：${escapeHtml(state.aiSettings?.customTtsBaseUrl || "未配置，请先在 API 设置中填写")}</small>
+                  </label>
+                `
+          }
+
+          <div class="bgm-config-box">
+            <div class="panel-head is-tight">
+              <span>AI 写稿模板与看图写稿</span>
+            </div>
+            <label class="field">
+              <span>写稿模板</span>
+              <select data-project-field="narrationTemplate">${narrationTemplateOptions}</select>
+              <small>${escapeHtml(activeNarrationTemplate.description)}</small>
+            </label>
+            <label class="field">
+              <span>目标长度档位</span>
+              <select data-project-field="narrationLength">${narrationLengthOptions}</select>
+            </label>
+            ${
+              (project.narrationTemplate || "training") === "custom"
+                ? `
+                  <label class="field">
+                    <span>自定义模板提示词</span>
+                    <textarea rows="3" placeholder="例如：面向新入职研发工程师，语气轻松但技术概念严谨..." data-project-field="narrationCustomPrompt">${escapeHtml(project.narrationCustomPrompt || "")}</textarea>
+                  </label>
+                `
+                : ""
+            }
+            <label class="field field-switch field-switch-compact">
+              <span>图文页用视觉模型写稿（qwen-vl）</span>
+              <input type="checkbox" ${project.visionScriptEnabled ? "checked" : ""} data-project-toggle="visionScriptEnabled" />
+            </label>
+            ${
+              project.visionScriptEnabled
+                ? `
+                  <label class="field">
+                    <span>正文少于多少字触发看图写稿</span>
+                    <input type="number" min="0" max="500" step="5" value="${Number(project.visionMinTextLength ?? 30)}" data-project-number="visionMinTextLength" />
+                    <small>复用阿里云百炼 API Key（模型：${escapeHtml(state.aiSettings?.qwenVlModel || "qwen-vl-plus")}），仅在存在服务端页图时生效。</small>
+                  </label>
+                `
+                : `<small>开启后，对正文极少（默认 &lt; 30 字）且有页图的图表/架构页自动发给千问视觉模型生成口播稿。</small>`
+            }
+          </div>
 
           <label class="field">
             <span>字幕样式</span>
@@ -3689,6 +3832,7 @@ function renderApp() {
         </div>
 
         ${renderProgressMarkup}
+        ${renderRenderQueueCard()}
         ${snapshotStatusMarkup}
         ${videoExportMarkup}
         ${renderExportFilesCard()}
@@ -3722,7 +3866,6 @@ function render() {
     <div class="app-shell">
       <div class="app-settings-bar"><button class="mini-button" type="button" data-action="api-settings" ${state.busy || state.renderJob.status === "running" ? "disabled" : ""}>API 与字体设置</button></div>
       <input id="ppt-file-input" class="sr-only" type="file" accept=".pptx" />
-      <input id="pdf-file-input" class="sr-only" type="file" accept=".pdf" />
       <input id="bgm-file-input" class="sr-only" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" />
       ${
         legacyCount > 0
@@ -3788,16 +3931,22 @@ APP.addEventListener("click", (event) => {
   switch (action) {
     case "api-settings":
       stopPreview(false);
-      void openApiSettings(() => {
+      void openApiSettings((info) => {
         previewAudioCache.clear();
+        if (info?.settings) {
+          state.aiSettings = {
+            ...state.aiSettings,
+            ...info.settings,
+          };
+          render();
+        } else {
+          void loadPublicAiSettings();
+        }
         void loadRenderEngineStatus();
       });
       break;
     case "open-ppt-upload":
       document.getElementById("ppt-file-input")?.click();
-      break;
-    case "open-pdf-upload":
-      document.getElementById("pdf-file-input")?.click();
       break;
     case "open-bgm-upload":
       document.getElementById("bgm-file-input")?.click();
@@ -3909,6 +4058,15 @@ APP.addEventListener("click", (event) => {
     case "refresh-exports":
       void refreshExportFiles();
       break;
+    case "refresh-render-queue":
+      void refreshRenderQueue();
+      break;
+    case "toggle-select-all-library":
+      toggleSelectAllLibraryProjects();
+      break;
+    case "batch-generate-videos":
+      void startBatchVideoGeneration();
+      break;
     default:
       break;
   }
@@ -3976,15 +4134,6 @@ APP.addEventListener("change", (event) => {
     return;
   }
 
-  if (target instanceof HTMLInputElement && target.id === "pdf-file-input") {
-    queueImportFiles(target.files);
-    if (getProject() && pendingImportPdfFile instanceof File) {
-      void importSelectedSources();
-    }
-    target.value = "";
-    return;
-  }
-
   if (target instanceof HTMLInputElement && target.id === "bgm-file-input") {
     const bgmFile = target.files?.[0];
     if (bgmFile) {
@@ -3997,7 +4146,14 @@ APP.addEventListener("change", (event) => {
   if (target instanceof HTMLSelectElement) {
     const projectField = target.getAttribute("data-project-field");
     if (projectField) {
-      if ((projectField === "voiceId" || projectField === "qwenFixedVoice") && state.preview.mode !== "idle") {
+      if (
+        (projectField === "voiceId" ||
+          projectField === "qwenFixedVoice" ||
+          projectField === "ttsProvider" ||
+          projectField === "edgeVoice" ||
+          projectField === "customTtsVoice") &&
+        state.preview.mode !== "idle"
+      ) {
         stopPreview(false);
       }
       updateProject((project) => {
@@ -4018,6 +4174,12 @@ APP.addEventListener("change", (event) => {
   }
 
   if (target instanceof HTMLInputElement && target.type === "checkbox") {
+    const librarySelectId = target.getAttribute("data-library-select");
+    if (librarySelectId) {
+      toggleLibraryBatchSelection(librarySelectId, target.checked);
+      return;
+    }
+
     const slideToggleField = target.getAttribute("data-slide-toggle");
     if (slideToggleField === "narrationLocked") {
       updateProject((project) => {
@@ -4066,5 +4228,7 @@ void refreshCompletedLibrary().then(async () => {
   await checkLegacyLocalProjectsForImport();
 });
 void refreshExportFiles();
+void refreshRenderQueue({ silent: true });
 void loadRenderEngineStatus();
+void loadPublicAiSettings();
 void resumePendingServerRenderJob();

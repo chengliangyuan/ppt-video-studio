@@ -45,3 +45,35 @@ test("settings persist privately, redact credentials, preserve blank keys and al
   assert.equal(cleared.qwenConfigured, false);
   assert.equal((await fs.readFile(file, "utf8")).includes("test-secret"), false);
 });
+
+test("TTS provider and custom TTS settings persist cleanly and redact optional custom API key", async (t) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ppt-tts-settings-test-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = createAiSettingsStore(directory);
+  const initial = await store.load();
+  assert.equal(initial.ttsProvider, "qwen");
+  assert.equal(initial.edgeTtsVoice, "zh-CN-XiaoxiaoNeural");
+  assert.equal(initial.customTtsApiKeyConfigured, false);
+
+  const saved = await store.save({
+    ttsProvider: "custom",
+    edgeTtsVoice: "zh-CN-YunyangNeural",
+    customTtsBaseUrl: "http://127.0.0.1:8880",
+    customTtsModel: "kokoro",
+    customTtsVoice: "zf_xiaoxiao",
+    customTtsApiKey: "custom-secret-token",
+    qwenVlModel: "qwen-vl-max",
+  });
+  assert.equal(saved.ttsProvider, "custom");
+  assert.equal(saved.edgeTtsVoice, "zh-CN-YunyangNeural");
+  assert.equal(saved.customTtsBaseUrl, "http://127.0.0.1:8880");
+  assert.equal(saved.customTtsApiKeyConfigured, true);
+  assert.equal("customTtsApiKey" in saved, false);
+  assert.equal(JSON.stringify(saved).includes("custom-secret-token"), false);
+  assert.equal(getAiConfig().customTtsApiKey, "custom-secret-token");
+  assert.equal(getAiConfig().qwenVlModel, "qwen-vl-max");
+
+  const cleared = await store.save({ clearCustomTtsKey: true });
+  assert.equal(cleared.customTtsApiKeyConfigured, false);
+  assert.equal(getAiConfig().customTtsApiKey, "");
+});

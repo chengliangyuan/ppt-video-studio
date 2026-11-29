@@ -128,16 +128,16 @@ export function parseFfmpegDurationFromStderr(stderr) {
 
 export async function measureAudioDurationSec(filePath, { ffmpegBin = "" } = {}) {
   const ext = path.extname(String(filePath || "")).toLowerCase();
-  if (ext === ".wav") {
-    try {
-      const buffer = await fs.readFile(filePath);
+  try {
+    const buffer = await fs.readFile(filePath);
+    if (ext === ".wav" || (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WAVE")) {
       const wavDuration = parseWavDurationFromBuffer(buffer);
       if (Number.isFinite(wavDuration) && wavDuration > 0) {
         return wavDuration;
       }
-    } catch {
-      // fall through to ffmpeg -i
     }
+  } catch {
+    // fall through to ffmpeg -i
   }
 
   if (!ffmpegBin) {
@@ -181,11 +181,19 @@ export function buildMeasuredCaptionTimeline(
     const durationSec = Math.max(0.05, Number(entry.durationSec) || 0.05);
     const startSec = Number(cursor.toFixed(3));
     const endSec = Number((cursor + durationSec).toFixed(3));
-    captionSegments.push({
+    const segment = {
       text: String(entry.text).trim(),
       startSec,
       endSec,
-    });
+    };
+    if (Array.isArray(entry.wordBoundaries) && entry.wordBoundaries.length > 0) {
+      segment.wordBoundaries = entry.wordBoundaries.map((wb) => ({
+        text: String(wb.text || ""),
+        startSec: Number((startSec + (Number(wb.offsetMs) || 0) / 1000).toFixed(3)),
+        endSec: Number((startSec + ((Number(wb.offsetMs) || 0) + (Number(wb.durationMs) || 0)) / 1000).toFixed(3)),
+      }));
+    }
+    captionSegments.push(segment);
     cursor += durationSec;
     if (index < validEntries.length - 1 && sentencePauseSec > 0) {
       cursor += sentencePauseSec;
@@ -313,6 +321,24 @@ export async function assembleSlideAudioWithPauses({
   }
 }
 
+async function readCachedSentenceMetadata(metaPath) {
+  try {
+    const raw = await fs.readFile(metaPath, "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      wordBoundaries: Array.isArray(parsed?.wordBoundaries) ? parsed.wordBoundaries : [],
+      durationMs: Number.isFinite(Number(parsed?.durationMs)) && Number(parsed?.durationMs) > 0 ? Number(parsed.durationMs) : 0,
+    };
+  } catch {
+    return { wordBoundaries: [], durationMs: 0 };
+  }
+}
+
+async function touchFileForLru(targetPath) {
+  const now = new Date();
+  await fs.utimes(targetPath, now, now).catch(() => undefined);
+}
+
 export async function synthesizeSlideBySentence({
   slide,
   provider,
@@ -326,11 +352,25 @@ export async function synthesizeSlideBySentence({
   sentencePauseMs = DEFAULT_SENTENCE_PAUSE_MS,
   slidePauseMs = DEFAULT_SLIDE_PAUSE_MS,
   synthesizeSentenceToFile,
+  ttsProvider = null,
+  voiceProfile = null,
+  settings = null,
 }) {
   const sentences = splitNarrationIntoSentences(slide?.narration || "");
   if (sentences.length === 0) {
     throw new Error(`幻灯片 ${slide?.id || ""} 没有可生成语音的文稿。`);
   }
+
+  const resolvedMeta =
+    ttsProvider && typeof ttsProvider.resolveCacheMetadata === "function"
+      ? ttsProvider.resolveCacheMetadata({ voiceProfile: voiceProfile || {}, settings: settings || {} })
+      : null;
+
+  const effectiveProvider = provider || resolvedMeta?.provider || ttsProvider?.id || "";
+  const effectiveModel = model !== undefined ? model : resolvedMeta?.model || "";
+  const effectiveVoice = voice !== undefined ? voice : resolvedMeta?.voice || "";
+  const effectiveInstructions = instructions !== undefined ? instructions : resolvedMeta?.instructions || "";
+  const effectiveExtension = resolvedMeta?.extension || ttsProvider?.defaultExtension || sentenceExtension || ".wav";
 
   await fs.mkdir(ttsCacheDir, { recursive: true });
   await fs.mkdir(generatedAudioDir, { recursive: true });
@@ -345,33 +385,85 @@ export async function synthesizeSlideBySentence({
 
   for (const sentence of sentences) {
     const key = buildSentenceTtsCacheKey({
-      provider,
-      model,
-      voice,
-      instructions,
+      provider: effectiveProvider,
+      model: effectiveModel,
+      voice: effectiveVoice,
+      instructions: effectiveInstructions,
       sentence,
     });
     sentenceKeys.push(key);
-    const cachedPath = path.join(ttsCacheDir, `${key}${sentenceExtension}`);
+    const cachedPath = path.join(ttsCacheDir, `${key}${effectiveExtension}`);
+    const metaPath = path.join(ttsCacheDir, `${key}.meta.json`);
+    let wordBoundaries = [];
+    let reportedDurationMs = 0;
 
     if (await fileExists(cachedPath)) {
       cacheHits += 1;
+      await touchFileForLru(cachedPath);
+      const cachedMeta = await readCachedSentenceMetadata(metaPath);
+      wordBoundaries = cachedMeta.wordBoundaries;
+      reportedDurationMs = cachedMeta.durationMs;
+      if (wordBoundaries.length > 0) {
+        await touchFileForLru(metaPath);
+      }
     } else {
-      const tempPath = path.join(ttsCacheDir, `.${key}-${randomUUID().slice(0, 8)}.tmp${sentenceExtension}`);
+      const tempPath = path.join(ttsCacheDir, `.${key}-${randomUUID().slice(0, 8)}.tmp${effectiveExtension}`);
       try {
-        await synthesizeSentenceToFile(sentence, tempPath);
-        await fs.rename(tempPath, cachedPath);
+        if (ttsProvider && typeof ttsProvider.synthesizeSentence === "function") {
+          const synthResult = await ttsProvider.synthesizeSentence({
+            sentence,
+            voiceProfile: voiceProfile || {},
+            settings: settings || {},
+            targetPath: tempPath,
+            ffmpegBin,
+          });
+          const producedPath = synthResult?.audioPath || tempPath;
+          if (producedPath !== cachedPath) {
+            await fs.rename(producedPath, cachedPath);
+          }
+          if (Array.isArray(synthResult?.wordBoundaries) && synthResult.wordBoundaries.length > 0) {
+            wordBoundaries = synthResult.wordBoundaries;
+          }
+          if (Number.isFinite(Number(synthResult?.durationMs)) && Number(synthResult?.durationMs) > 0) {
+            reportedDurationMs = Number(synthResult.durationMs);
+          }
+          if (wordBoundaries.length > 0 || reportedDurationMs > 0) {
+            await fs
+              .writeFile(
+                metaPath,
+                JSON.stringify({ wordBoundaries, durationMs: reportedDurationMs }),
+                "utf8",
+              )
+              .catch(() => undefined);
+          }
+        } else if (typeof synthesizeSentenceToFile === "function") {
+          await synthesizeSentenceToFile(sentence, tempPath);
+          await fs.rename(tempPath, cachedPath);
+        } else {
+          throw new Error("缺少有效的逐句语音合成实现。");
+        }
       } finally {
         await fs.unlink(tempPath).catch(() => undefined);
       }
     }
 
-    const durationSec = await measureAudioDurationSec(cachedPath, { ffmpegBin });
+    let durationSec = 0;
+    try {
+      durationSec = await measureAudioDurationSec(cachedPath, { ffmpegBin });
+    } catch (measureError) {
+      if (reportedDurationMs > 0) {
+        durationSec = reportedDurationMs / 1000;
+      } else {
+        throw measureError;
+      }
+    }
+
     sentencePaths.push(cachedPath);
     sentenceEntries.push({
       text: sentence,
       cacheKey: key,
       durationSec,
+      wordBoundaries,
     });
   }
 
@@ -423,6 +515,6 @@ export async function synthesizeSlideBySentence({
     cacheHits,
     sentencePauseMs: safeSentencePauseMs,
     slidePauseMs: safeSlidePauseMs,
-    provider,
+    provider: effectiveProvider,
   };
 }

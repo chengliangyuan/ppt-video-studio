@@ -43,6 +43,39 @@ export const QWEN_VOICE_OPTIONS = [
   },
 ];
 
+export const TTS_PROVIDER_OPTIONS = [
+  { id: "", name: "跟随全局设置" },
+  { id: "qwen", name: "千问（阿里云百炼）" },
+  { id: "edge", name: "Edge（免费微软神经语音）" },
+  { id: "custom", name: "自定义（OpenAI 兼容）" },
+];
+
+export const EDGE_TTS_VOICES = [
+  { id: "zh-CN-XiaoxiaoNeural", name: "晓晓（温暖自然女声）" },
+  { id: "zh-CN-YunyangNeural", name: "云扬（专业沉稳男声）" },
+  { id: "zh-CN-XiaoyiNeural", name: "晓伊（亲切明快女声）" },
+  { id: "zh-CN-YunjianNeural", name: "云健（浑厚叙事男声）" },
+  { id: "zh-CN-YunxiNeural", name: "云希（阳光青年男声）" },
+  { id: "zh-CN-XiaochenNeural", name: "晓辰（知性讲师女声）" },
+];
+
+export const NARRATION_TEMPLATES = [
+  { id: "training", name: "课程培训（默认）", description: "企业培训讲师口吻，注重讲清原理、动作与注意事项。" },
+  { id: "product", name: "产品汇报", description: "商务与产品汇报风格，突出背景、价值亮点与落地收益。" },
+  { id: "brief", name: "简明速览", description: "直奔核心结论，精炼不啰嗦，适合快节奏概览。" },
+  { id: "custom", name: "自定义模板", description: "使用自定义系统提示词控制讲稿风格与角色。" },
+];
+
+export const NARRATION_LENGTH_OPTIONS = [
+  { id: "brief", name: "简明（2-4句 / 约 60-140 字）" },
+  { id: "standard", name: "标准（4-7句 / 约 120-260 字）" },
+  { id: "detailed", name: "详细（7-10句 / 约 220-400 字）" },
+];
+
+export const DEFAULT_NARRATION_TEMPLATE = "training";
+export const DEFAULT_NARRATION_LENGTH = "standard";
+export const DEFAULT_VISION_MIN_TEXT_LENGTH = 30;
+
 export const CAPTION_PRESETS = [
   {
     id: "clean-bottom",
@@ -532,6 +565,22 @@ export function normalizeProjectDraft(project) {
   project.contentSourceFileName = project.contentSourceFileName || project.sourceFileName || "";
   project.visualSourceFileName = project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName || "";
   project.qwenFixedVoice = project.qwenFixedVoice || "";
+  project.ttsProvider = ["", "qwen", "edge", "custom"].includes(String(project.ttsProvider || "").trim().toLowerCase())
+    ? String(project.ttsProvider || "").trim().toLowerCase()
+    : "";
+  project.edgeVoice = String(project.edgeVoice || "").trim();
+  project.customTtsVoice = String(project.customTtsVoice || "").trim();
+  project.narrationTemplate = NARRATION_TEMPLATES.some((item) => item.id === project.narrationTemplate)
+    ? project.narrationTemplate
+    : DEFAULT_NARRATION_TEMPLATE;
+  project.narrationLength = NARRATION_LENGTH_OPTIONS.some((item) => item.id === project.narrationLength)
+    ? project.narrationLength
+    : DEFAULT_NARRATION_LENGTH;
+  project.narrationCustomPrompt = String(project.narrationCustomPrompt || "");
+  project.visionScriptEnabled = Boolean(project.visionScriptEnabled);
+  project.visionMinTextLength = Number.isFinite(Number(project.visionMinTextLength))
+    ? clamp(Math.round(Number(project.visionMinTextLength)), 0, 500)
+    : DEFAULT_VISION_MIN_TEXT_LENGTH;
   project.videoExportMode = VIDEO_EXPORT_MODES.some((mode) => mode.id === project.videoExportMode)
     ? project.videoExportMode
     : DEFAULT_VIDEO_EXPORT_MODE;
@@ -625,6 +674,14 @@ export function buildProjectFromDeck(deck, options = {}) {
     visualTrack,
     voiceId,
     qwenFixedVoice: "",
+    ttsProvider: "",
+    edgeVoice: "",
+    customTtsVoice: "",
+    narrationTemplate: DEFAULT_NARRATION_TEMPLATE,
+    narrationLength: DEFAULT_NARRATION_LENGTH,
+    narrationCustomPrompt: "",
+    visionScriptEnabled: false,
+    visionMinTextLength: DEFAULT_VISION_MIN_TEXT_LENGTH,
     captionStyleId: "clean-bottom",
     videoExportMode: DEFAULT_VIDEO_EXPORT_MODE,
     transition: DEFAULT_TRANSITION,
@@ -664,6 +721,15 @@ export function buildRenderPlan(project) {
       visualSourceFileName: project.visualSourceFileName || project.visualTrack?.sourceFileName || project.sourceFileName,
       voiceId: project.voiceId,
       qwenFixedVoice: project.qwenFixedVoice || "",
+      ttsProvider: project.ttsProvider || "",
+      edgeVoice: project.edgeVoice || "",
+      customTtsVoice: project.customTtsVoice || "",
+      narrationTemplate: project.narrationTemplate || DEFAULT_NARRATION_TEMPLATE,
+      narrationLength: project.narrationLength || DEFAULT_NARRATION_LENGTH,
+      visionScriptEnabled: Boolean(project.visionScriptEnabled),
+      visionMinTextLength: Number.isFinite(Number(project.visionMinTextLength))
+        ? Number(project.visionMinTextLength)
+        : DEFAULT_VISION_MIN_TEXT_LENGTH,
       captionStyleId: project.captionStyleId,
       videoExportMode: project.videoExportMode || DEFAULT_VIDEO_EXPORT_MODE,
       transition: project.transition || DEFAULT_TRANSITION,

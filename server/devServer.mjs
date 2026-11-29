@@ -9,57 +9,34 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import ffmpegPath from "ffmpeg-static";
-import { VOICE_PRESETS } from "../src/studioModel.js";
+import { VOICE_PRESETS, buildCaptionTimeline } from "../src/studioModel.js";
 import {
+  NARRATION_REFINE_CONCURRENCY,
   getAiConfig,
   getProviderLabel,
   hasNarrationProvider,
   hasQwenTts,
   loadLocalEnvFile,
   refineSlideNarration,
+  refineSlidesWithConcurrency,
   reviewProjectNarrations,
   synthesizeSpeechWithQwen,
 } from "./modelApis.mjs";
 import { createNativePreviewCacheKey, ensureNativePreviewBundle } from "./nativePreview.mjs";
-import {
-  MAX_UPLOAD_FONT_BYTES,
-  listUserFonts,
-  resolveFontAssetStatus,
-  resolveUserFontsDir,
-  saveUserFont,
-} from "./fontAssets.mjs";
+import { resolveFontAssetStatus, resolveUserFontsDir } from "./fontAssets.mjs";
 import { resolvePresentationRenderEngineStatus } from "./renderEngine.mjs";
 import { createAiSettingsStore } from "./aiSettings.mjs";
 import { isLocalRequest, resolvePublicFile } from "./httpSecurity.mjs";
 import {
-  buildAttachmentContentDisposition,
-  extractExportFileNameFromUrl,
-  listExportFiles,
-  resolveExportFile,
-} from "./exportsStore.mjs";
-import {
-  MAX_BGM_BYTES,
-  deleteProject,
-  deleteProjectBgmFile,
-  extractProjectIdFromUrl,
-  extractProjectSubpathFromUrl,
   getProject as loadStoredProject,
   isValidProjectId,
-  listProjects,
   resolveProjectBgmFile,
   resolveProjectSnapshotFile,
   resolveProjectsDir,
   saveProject,
-  saveProjectBgmFile,
-  syncSnapshotsToProjectDir,
 } from "./projectStore.mjs";
-import {
-  isValidSnapshotFileName,
-  isValidSnapshotProjectId,
-  renderPdfBufferToSnapshots,
-  renderPptxBufferToSnapshots,
-  resolvePdftoppmBinary,
-} from "./snapshotRenderer.mjs";
+import { resolvePdftoppmBinary } from "./snapshotRenderer.mjs";
+import { createResourceRouteHandler } from "./routes/resourceRoutes.mjs";
 import {
   FAST_RENDER_SEGMENT_SLIDE_COUNT,
   VIDEO_EXPORT_FRAME_RATE,
@@ -87,6 +64,17 @@ import {
   resolveTtsCacheDir,
   synthesizeSlideBySentence,
 } from "./ttsPipeline.mjs";
+import {
+  EDGE_TTS_VOICES,
+  getTtsProvider,
+  resolveEffectiveTtsProviderId,
+  resolveTtsAvailability,
+} from "./tts/index.mjs";
+import {
+  resolveCacheMaxAgeMs,
+  resolveTtsCacheMaxBytes,
+  scheduleDiskCleanup,
+} from "./diskCleanup.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -161,16 +149,27 @@ function getVoiceProfile(voiceId) {
 function resolveTtsVoiceProfile(voiceId, options = {}) {
   const baseProfile = getVoiceProfile(voiceId);
   const fixedQwenVoice = String(options.qwenFixedVoice || "").trim();
+  const ttsProvider = String(options.ttsProvider || "").trim().toLowerCase();
+  const edgeVoice = String(options.edgeVoice || "").trim();
+  const customTtsVoice = String(options.customTtsVoice || "").trim();
 
-  if (!fixedQwenVoice) {
-    return baseProfile;
-  }
-
-  return {
+  const resolved = {
     ...baseProfile,
-    qwenVoice: fixedQwenVoice,
-    fixedQwenVoice: true,
   };
+  if (fixedQwenVoice) {
+    resolved.qwenVoice = fixedQwenVoice;
+    resolved.fixedQwenVoice = true;
+  }
+  if (ttsProvider === "qwen" || ttsProvider === "edge" || ttsProvider === "custom") {
+    resolved.ttsProvider = ttsProvider;
+  }
+  if (edgeVoice) {
+    resolved.edgeVoice = edgeVoice;
+  }
+  if (customTtsVoice) {
+    resolved.customTtsVoice = customTtsVoice;
+  }
+  return resolved;
 }
 
 function sanitizeNarrationText(value) {
@@ -211,31 +210,6 @@ async function synthesizeLocalSaySentenceToFile(sentence, voiceProfile, targetPa
   }
 }
 
-async function synthesizeQwenSentenceToFile(sentence, voiceProfile, config, targetPath) {
-  const qwenResult = await synthesizeSpeechWithQwen({
-    text: sentence,
-    voiceProfile,
-    config,
-  });
-
-  let audioBuffer = null;
-  if (qwenResult.audioData) {
-    audioBuffer = Buffer.from(qwenResult.audioData, "base64");
-  } else if (qwenResult.audioUrl) {
-    const audioResponse = await fetch(qwenResult.audioUrl);
-    if (!audioResponse.ok) {
-      throw new Error(`Qwen 音频下载失败 (${audioResponse.status})`);
-    }
-    audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
-  }
-
-  if (!audioBuffer || audioBuffer.length === 0) {
-    throw new Error("Qwen TTS 没有返回可保存的音频数据。");
-  }
-
-  await fs.writeFile(targetPath, audioBuffer);
-}
-
 async function ensureAudioAsset(slide, voiceProfile, options = {}) {
   const narration = sanitizeNarrationText(slide.narration);
   if (!narration) {
@@ -245,75 +219,83 @@ async function ensureAudioAsset(slide, voiceProfile, options = {}) {
   const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
   const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
   const config = getAiConfig();
+  const effectiveProviderId = resolveEffectiveTtsProviderId(voiceProfile, config);
+  const provider = getTtsProvider(effectiveProviderId);
 
-  if (hasQwenTts(config)) {
-    const effectiveVoice = voiceProfile.qwenVoice || config.qwenTtsVoice;
-    const effectiveInstructions = voiceProfile.fixedQwenVoice
-      ? config.qwenTtsInstructions
-      : voiceProfile.qwenInstructions;
-
+  if (provider.isAvailable(config)) {
+    const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
     const asset = await synthesizeSlideBySentence({
       slide: { ...slide, narration },
-      provider: "qwen",
-      model: config.qwenTtsModel,
-      voice: effectiveVoice,
-      instructions: effectiveInstructions,
-      sentenceExtension: ".wav",
+      ttsProvider: provider,
+      voiceProfile,
+      settings: config,
+      ttsCacheDir,
+      generatedAudioDir,
+      ffmpegBin: ffmpegPath || "",
+      sentencePauseMs,
+      slidePauseMs,
+    });
+
+    return {
+      ...asset,
+      voiceId: voiceProfile.id,
+      voiceName: cacheMeta.voice,
+      speechRate: voiceProfile.speechRate,
+    };
+  }
+
+  if (effectiveProviderId === "qwen" && process.platform === "darwin") {
+    const asset = await synthesizeSlideBySentence({
+      slide: { ...slide, narration },
+      provider: "local-say",
+      model: `say-rate-${voiceProfile.speechRate}`,
+      voice: voiceProfile.sayVoice,
+      instructions: voiceProfile.id,
+      sentenceExtension: ".m4a",
       ttsCacheDir,
       generatedAudioDir,
       ffmpegBin: ffmpegPath || "",
       sentencePauseMs,
       slidePauseMs,
       synthesizeSentenceToFile: (sentence, tempPath) =>
-        synthesizeQwenSentenceToFile(sentence, voiceProfile, config, tempPath),
+        synthesizeLocalSaySentenceToFile(sentence, voiceProfile, tempPath),
     });
 
     return {
       ...asset,
       voiceId: voiceProfile.id,
-      voiceName: effectiveVoice,
+      voiceName: voiceProfile.sayVoice,
       speechRate: voiceProfile.speechRate,
     };
   }
 
-  if (process.platform !== "darwin") {
-    throw new Error("当前没有可用的在线 TTS 配置，并且本机不支持 macOS say 兜底。");
+  if (effectiveProviderId === "custom") {
+    throw new Error("当前选择了自定义 TTS 引擎，但尚未配置有效的 Base URL，请在「API 设置」中填写或切换为 Edge / 千问引擎。");
   }
 
-  const asset = await synthesizeSlideBySentence({
-    slide: { ...slide, narration },
-    provider: "local-say",
-    model: `say-rate-${voiceProfile.speechRate}`,
-    voice: voiceProfile.sayVoice,
-    instructions: voiceProfile.id,
-    sentenceExtension: ".m4a",
-    ttsCacheDir,
-    generatedAudioDir,
-    ffmpegBin: ffmpegPath || "",
-    sentencePauseMs,
-    slidePauseMs,
-    synthesizeSentenceToFile: (sentence, tempPath) =>
-      synthesizeLocalSaySentenceToFile(sentence, voiceProfile, tempPath),
-  });
-
-  return {
-    ...asset,
-    voiceId: voiceProfile.id,
-    voiceName: voiceProfile.sayVoice,
-    speechRate: voiceProfile.speechRate,
-  };
+  throw new Error(`当前语音引擎（${provider.label}）未配置或不可用，请在「API 设置」中完善配置或切换为 Edge（免费）引擎。`);
 }
 
 function createTtsJobKey(voiceProfile, slides, options = {}) {
   const sentencePauseMs = normalizePauseMs(options.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
   const slidePauseMs = normalizePauseMs(options.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
+  const config = options.config || getAiConfig();
+  const effectiveProvider = resolveEffectiveTtsProviderId(voiceProfile, config);
+  const provider = getTtsProvider(effectiveProvider);
+  const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
   return createHash("sha1")
     .update(
       JSON.stringify({
-        v: 2,
+        v: 3,
+        provider: cacheMeta.provider,
+        model: cacheMeta.model,
+        voice: cacheMeta.voice,
+        instructions: cacheMeta.instructions,
         voiceId: voiceProfile.id,
         qwenVoice: voiceProfile.qwenVoice || "",
         fixedQwenVoice: Boolean(voiceProfile.fixedQwenVoice),
+        edgeVoice: voiceProfile.edgeVoice || "",
+        customTtsVoice: voiceProfile.customTtsVoice || "",
         speechRate: voiceProfile.speechRate,
         sentencePauseMs,
         slidePauseMs,
@@ -1374,6 +1356,25 @@ async function serveStatic(requestPath, response, options = {}) {
   await streamFileWithRange(targetPath, response, options);
 }
 
+const handleResourceRoutes = createResourceRouteHandler({
+  projectRoot,
+  projectsDir,
+  downloadsDir,
+  userFontsDir,
+  generatedNativePreviewDir,
+  tempVideoDir,
+  ffmpegPath,
+  execFileAsync,
+  sendJson,
+  sendText,
+  readRequestBuffer,
+  readJsonBody,
+  streamFileWithRange,
+  sanitizeProjectId,
+  ensureFastRenderProjectDir,
+  resolveFastRenderSnapshotsDir,
+});
+
 const server = createServer(async (request, response) => {
   try {
     if (!isLocalRequest(request)) {
@@ -1412,18 +1413,26 @@ const server = createServer(async (request, response) => {
 
     if (request.method === "GET" && request.url === "/api/health") {
       const config = getAiConfig();
+      const ttsAvail = resolveTtsAvailability({}, config);
       sendJson(response, 200, {
         ok: true,
         platform: process.platform,
         providers: {
           narration: hasNarrationProvider(config) ? "remote-llm" : "local-template",
-          tts: hasQwenTts(config) ? "qwen" : process.platform === "darwin" ? "local-say" : "unavailable",
+          tts: ttsAvail.available
+            ? ttsAvail.providerId
+            : process.platform === "darwin"
+              ? "local-say"
+              : "unavailable",
         },
         configured: {
           deepseek: Boolean(config.deepseekApiKey),
           deepseekModel: config.deepseekModel,
           deepseekThinking: config.deepseekThinking,
           qwen: Boolean(config.dashscopeApiKey),
+          ttsProvider: config.ttsProvider,
+          edgeTtsVoices: EDGE_TTS_VOICES.length,
+          customTts: Boolean(config.customTtsBaseUrl),
         },
       });
       return;
@@ -1437,6 +1446,7 @@ const server = createServer(async (request, response) => {
       }
 
       const body = await readJsonBody(request);
+      const projectId = String(body.projectId || "").trim();
       const projectTitle = String(body.projectTitle || "未命名项目");
       const voiceProfile = getVoiceProfile(body.voiceId);
       const slides = Array.isArray(body.slides) ? body.slides : [];
@@ -1445,39 +1455,51 @@ const server = createServer(async (request, response) => {
         return;
       }
 
-      let providerUsed = "";
-      let fallbackFrom = "";
-      const preferredNarrationProvider = config.deepseekApiKey ? "deepseek" : "qwen";
-      const refinedSlides = [];
+      const templateId = String(body.templateId || config.narrationTemplate || "training").trim();
+      const lengthMode = String(body.lengthMode || config.narrationLength || "").trim();
+      const customPrompt = String(body.customPrompt ?? config.narrationCustomPrompt ?? "").trim();
+      const visionScriptEnabled =
+        body.visionScriptEnabled !== undefined
+          ? Boolean(body.visionScriptEnabled)
+          : config.visionScriptEnabled === "true";
+      const visionMinTextLength =
+        body.visionMinTextLength !== undefined && Number.isFinite(Number(body.visionMinTextLength))
+          ? Number(body.visionMinTextLength)
+          : Number(config.visionMinTextLength || 30);
 
-      for (const slide of slides) {
-        const result = await refineSlideNarration({
-          projectTitle,
-          slide,
-          voiceProfile,
-          config,
-          preferredProvider: providerUsed,
-        });
-
-        if (!providerUsed) {
-          providerUsed = result.provider;
-          if (providerUsed !== preferredNarrationProvider && preferredNarrationProvider) {
-            fallbackFrom = preferredNarrationProvider;
-          }
-        }
-
-        refinedSlides.push({
-          id: slide.id,
-          narration: result.narration,
-        });
-      }
+      const batchResult = await refineSlidesWithConcurrency({
+        projectTitle,
+        slides,
+        voiceProfile,
+        config,
+        concurrency: NARRATION_REFINE_CONCURRENCY,
+        templateId,
+        lengthMode,
+        customPrompt,
+        visionScriptEnabled,
+        visionMinTextLength,
+        resolveSlideSnapshotBuffer: projectId
+          ? async (slide) => {
+              const zeroBasedIndex = Number.isInteger(Number(slide?.slideIndex))
+                ? Number(slide.slideIndex)
+                : Math.max(0, (Number(slide?.index) || 1) - 1);
+              const snapshotPath = await resolveRenderableSnapshotPath(projectId, zeroBasedIndex);
+              if (!snapshotPath) {
+                return null;
+              }
+              return fs.readFile(snapshotPath);
+            }
+          : null,
+      });
 
       sendJson(response, 200, {
-        slides: refinedSlides,
-        provider: providerUsed,
-        providerLabel: getProviderLabel(providerUsed),
-        fallbackFrom,
-        fallbackLabel: fallbackFrom ? getProviderLabel(fallbackFrom) : "",
+        slides: batchResult.slides,
+        provider: batchResult.provider,
+        providerLabel: batchResult.providerLabel,
+        fallbackFrom: batchResult.fallbackFrom,
+        fallbackLabel: batchResult.fallbackLabel,
+        visionCount: batchResult.visionCount,
+        concurrency: NARRATION_REFINE_CONCURRENCY,
       });
       return;
     }
@@ -1498,6 +1520,9 @@ const server = createServer(async (request, response) => {
         return;
       }
 
+      const templateId = String(body.templateId || config.narrationTemplate || "training").trim();
+      const lengthMode = String(body.lengthMode || config.narrationLength || "").trim();
+      const customPrompt = String(body.customPrompt ?? config.narrationCustomPrompt ?? "").trim();
       const preferredNarrationProvider = config.deepseekApiKey ? "deepseek" : "qwen";
       const result = await reviewProjectNarrations({
         projectTitle,
@@ -1505,6 +1530,9 @@ const server = createServer(async (request, response) => {
         voiceProfile,
         config,
         preferredProvider: preferredNarrationProvider,
+        templateId,
+        lengthMode,
+        customPrompt,
       });
 
       sendJson(response, 200, {
@@ -1522,15 +1550,24 @@ const server = createServer(async (request, response) => {
 
     if (request.method === "POST" && request.url === "/api/tts") {
       const config = getAiConfig();
-      if (!hasQwenTts(config) && process.platform !== "darwin") {
-        sendJson(response, 501, { error: "当前没有可用的 Qwen TTS 配置，并且本机不支持 macOS say 兜底。" });
-        return;
-      }
-
       const body = await readJsonBody(request);
       const voiceProfile = resolveTtsVoiceProfile(body.voiceId, {
         qwenFixedVoice: body.qwenFixedVoice,
+        ttsProvider: body.ttsProvider,
+        edgeVoice: body.edgeVoice,
+        customTtsVoice: body.customTtsVoice,
       });
+      const ttsAvail = resolveTtsAvailability(voiceProfile, config);
+      if (!ttsAvail.available && !(ttsAvail.providerId === "qwen" && process.platform === "darwin")) {
+        sendJson(response, 501, {
+          error:
+            ttsAvail.providerId === "custom"
+              ? "当前选择了自定义 TTS 引擎，但尚未配置接口地址（Base URL），请在「API 设置」中填写或切换回千问 / Edge 引擎。"
+              : `当前选择的语音引擎（${ttsAvail.providerLabel}）不可用，请在「API 设置」中完善配置或切换为 Edge（免费）引擎。`,
+        });
+        return;
+      }
+
       const slides = Array.isArray(body.slides) ? body.slides : [];
       if (slides.length === 0) {
         sendJson(response, 400, { error: "没有收到要生成语音的幻灯片。" });
@@ -1539,16 +1576,22 @@ const server = createServer(async (request, response) => {
 
       const sentencePauseMs = normalizePauseMs(body.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
       const slidePauseMs = normalizePauseMs(body.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
+      const provider = getTtsProvider(ttsAvail.providerId);
+      const cacheMeta = provider.resolveCacheMetadata({ voiceProfile, settings: config });
       const voicePayload = {
         id: voiceProfile.id,
+        provider: ttsAvail.providerId,
         sayVoice: voiceProfile.sayVoice,
         qwenVoice: voiceProfile.qwenVoice || config.qwenTtsVoice,
         fixedQwenVoice: String(body.qwenFixedVoice || "").trim(),
+        edgeVoice: voiceProfile.edgeVoice || config.edgeTtsVoice,
+        customTtsVoice: voiceProfile.customTtsVoice || config.customTtsVoice,
+        effectiveVoice: cacheMeta.voice,
         speechRate: voiceProfile.speechRate,
         sentencePauseMs,
         slidePauseMs,
       };
-      const jobId = createTtsJobKey(voiceProfile, slides, { sentencePauseMs, slidePauseMs });
+      const jobId = createTtsJobKey(voiceProfile, slides, { sentencePauseMs, slidePauseMs, config });
       const existingJob = ttsJobs.get(jobId);
       if (existingJob?.status === "ready" && existingJob.payload) {
         sendJson(response, 200, existingJob.payload);
@@ -1636,47 +1679,7 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    if (request.method === "GET" && request.url.split("?")[0] === "/api/fonts") {
-      const files = await listUserFonts(userFontsDir);
-      sendJson(response, 200, {
-        ok: true,
-        fontsDir: userFontsDir,
-        files,
-      });
-      return;
-    }
-
-    if (request.method === "POST" && request.url.split("?")[0] === "/api/fonts") {
-      const requestUrl = new URL(request.url, "http://127.0.0.1");
-      const fileName = String(requestUrl.searchParams.get("fileName") || "").trim();
-      if (!fileName) {
-        sendJson(response, 400, { error: "缺少字体文件名参数 fileName。" });
-        return;
-      }
-
-      const fontBuffer = await readRequestBuffer(request, MAX_UPLOAD_FONT_BYTES);
-      try {
-        const saved = await saveUserFont(userFontsDir, fileName, fontBuffer);
-        if (process.platform === "linux") {
-          await execFileAsync("fc-cache", ["-f", userFontsDir]).catch(() => undefined);
-        }
-        const files = await listUserFonts(userFontsDir);
-        sendJson(response, 200, {
-          ok: true,
-          file: {
-            fileName: saved.fileName,
-            ext: saved.ext,
-            sizeBytes: saved.sizeBytes,
-            modifiedAt: saved.modifiedAt,
-          },
-          files,
-        });
-      } catch (fontError) {
-        const statusCode = Number(fontError?.statusCode) || 400;
-        sendJson(response, statusCode, {
-          error: fontError instanceof Error ? fontError.message : "字体上传失败。",
-        });
-      }
+    if (await handleResourceRoutes(request, response)) {
       return;
     }
 
@@ -1771,309 +1774,6 @@ const server = createServer(async (request, response) => {
       return;
     }
 
-    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshots/from-pptx") {
-      const requestUrl = new URL(request.url, "http://127.0.0.1");
-      const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
-      const fileName = String(requestUrl.searchParams.get("fileName") || "deck.pptx").trim();
-      if (!isValidSnapshotProjectId(projectId)) {
-        sendJson(response, 400, { error: "缺少有效的 projectId（仅允许字母、数字、连字符和下划线）。" });
-        return;
-      }
-
-      const sourceBuffer = await readRequestBuffer(request);
-      if (sourceBuffer.length === 0) {
-        sendJson(response, 400, { error: "没有收到可用的 PPTX 文件内容。" });
-        return;
-      }
-
-      try {
-        const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
-        const result = await renderPptxBufferToSnapshots({
-          buffer: sourceBuffer,
-          fileName,
-          projectId,
-          snapshotsDir,
-          generatedNativePreviewDir,
-          projectRoot,
-          ffmpegBin: ffmpegPath || "",
-          workRootDir: path.join(tempVideoDir, "snapshot-jobs"),
-        });
-        await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, projectId, {
-          createIfMissing: false,
-          replaceAll: true,
-        }).catch(() => undefined);
-        sendJson(response, 200, result);
-      } catch (renderError) {
-        const statusCode = Number(renderError?.statusCode) || 500;
-        sendJson(response, statusCode, {
-          error: renderError instanceof Error ? renderError.message : "服务端 PPTX 直出页图失败。",
-          code: renderError?.code || "",
-          fallback: renderError?.fallback || "",
-          pdfUrl: renderError?.pdfUrl || "",
-          manifest: renderError?.manifest || null,
-        });
-      }
-      return;
-    }
-
-    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshots/from-pdf") {
-      const requestUrl = new URL(request.url, "http://127.0.0.1");
-      const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
-      const fileName = String(requestUrl.searchParams.get("fileName") || "slides.pdf").trim();
-      if (!isValidSnapshotProjectId(projectId)) {
-        sendJson(response, 400, { error: "缺少有效的 projectId（仅允许字母、数字、连字符和下划线）。" });
-        return;
-      }
-
-      const sourceBuffer = await readRequestBuffer(request);
-      if (sourceBuffer.length === 0) {
-        sendJson(response, 400, { error: "没有收到可用的 PDF 文件内容。" });
-        return;
-      }
-
-      try {
-        const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
-        const result = await renderPdfBufferToSnapshots({
-          buffer: sourceBuffer,
-          fileName,
-          projectId,
-          snapshotsDir,
-          ffmpegBin: ffmpegPath || "",
-          workRootDir: path.join(tempVideoDir, "snapshot-jobs"),
-        });
-        await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, projectId, {
-          createIfMissing: false,
-          replaceAll: true,
-        }).catch(() => undefined);
-        sendJson(response, 200, result);
-      } catch (renderError) {
-        const statusCode = Number(renderError?.statusCode) || 500;
-        sendJson(response, statusCode, {
-          error: renderError instanceof Error ? renderError.message : "服务端 PDF 直出页图失败。",
-          code: renderError?.code || "",
-          fallback: renderError?.code === "PDFTOPPM_MISSING" ? "pdfjs" : "",
-        });
-      }
-      return;
-    }
-
-    if (
-      (request.method === "GET" || request.method === "HEAD") &&
-      request.url.split("?")[0].startsWith("/api/render/snapshots/")
-    ) {
-      const parsed = extractProjectSubpathFromUrl(request.url, "/api/render/snapshots/");
-      if (!parsed || parsed.segments.length !== 1 || !isValidSnapshotFileName(parsed.segments[0])) {
-        sendJson(response, 400, { error: "请求的页图路径无效。" });
-        return;
-      }
-
-      const fileInfo = await resolveProjectSnapshotFile(
-        projectsDir,
-        parsed.projectId,
-        parsed.segments[0],
-        resolveFastRenderSnapshotsDir(parsed.projectId),
-      );
-      if (!fileInfo) {
-        sendJson(response, 404, { error: "未找到对应的页图快照。" });
-        return;
-      }
-
-      await streamFileWithRange(fileInfo.targetPath, response, {
-        headOnly: request.method === "HEAD",
-        rangeHeader: request.headers.range,
-        contentType: "image/png",
-        cacheControl: "no-store",
-      });
-      return;
-    }
-
-    if (request.method === "POST" && request.url.split("?")[0] === "/api/render/snapshot") {
-      const requestUrl = new URL(request.url, "http://127.0.0.1");
-      const projectId = String(requestUrl.searchParams.get("projectId") || "").trim();
-      const slideIndex = Number(requestUrl.searchParams.get("index"));
-      if (!projectId || !Number.isInteger(slideIndex) || slideIndex < 0) {
-        sendJson(response, 400, { error: "缺少有效的项目或页码信息。" });
-        return;
-      }
-
-      const sourceBuffer = await readRequestBuffer(request);
-      if (sourceBuffer.length === 0) {
-        sendJson(response, 400, { error: "没有收到可用的页面快照数据。" });
-        return;
-      }
-
-      const { snapshotsDir } = await ensureFastRenderProjectDir(projectId);
-      const snapshotPath = path.join(snapshotsDir, `${String(slideIndex + 1).padStart(4, "0")}.png`);
-      await fs.writeFile(snapshotPath, sourceBuffer);
-      await syncSnapshotsToProjectDir(snapshotsDir, projectsDir, sanitizeProjectId(projectId), {
-        createIfMissing: false,
-        replaceAll: false,
-      }).catch(() => undefined);
-      sendJson(response, 200, {
-        ok: true,
-        projectId: sanitizeProjectId(projectId),
-        slideIndex,
-      });
-      return;
-    }
-
-    if (request.method === "GET" && request.url.split("?")[0] === "/api/projects") {
-      const projects = await listProjects(projectsDir);
-      sendJson(response, 200, {
-        ok: true,
-        projects,
-      });
-      return;
-    }
-
-    if (request.method === "POST" && request.url.split("?")[0] === "/api/projects") {
-      const payload = await readJsonBody(request);
-      const candidateId = String(payload?.id || payload?.project?.id || "").trim();
-      if (candidateId && !isValidProjectId(candidateId)) {
-        sendJson(response, 400, { error: "projectId 格式无效，仅允许字母、数字、连字符和下划线。" });
-        return;
-      }
-
-      try {
-        const fastSnapshotsDir = candidateId ? resolveFastRenderSnapshotsDir(candidateId) : "";
-        const saved = await saveProject(projectsDir, payload, {
-          fastRenderSnapshotsDir: fastSnapshotsDir,
-        });
-        sendJson(response, 200, {
-          ok: true,
-          ...saved,
-        });
-      } catch (projectError) {
-        const statusCode = Number(projectError?.statusCode) || 400;
-        sendJson(response, statusCode, {
-          error: projectError instanceof Error ? projectError.message : "保存项目失败。",
-        });
-      }
-      return;
-    }
-
-    if (request.url.split("?")[0].startsWith("/api/projects/")) {
-      const subpath = extractProjectSubpathFromUrl(request.url, "/api/projects/");
-      if (subpath && subpath.segments.length === 2 && subpath.segments[0] === "snapshots") {
-        if (request.method !== "GET" && request.method !== "HEAD") {
-          sendText(response, 405, "Method not allowed");
-          return;
-        }
-        const fileName = subpath.segments[1];
-        if (!isValidSnapshotFileName(fileName)) {
-          sendJson(response, 400, { error: "请求的快照文件名无效。" });
-          return;
-        }
-        const fileInfo = await resolveProjectSnapshotFile(
-          projectsDir,
-          subpath.projectId,
-          fileName,
-          resolveFastRenderSnapshotsDir(subpath.projectId),
-        );
-        if (!fileInfo) {
-          sendJson(response, 404, { error: "未找到对应的项目页图快照。" });
-          return;
-        }
-        await streamFileWithRange(fileInfo.targetPath, response, {
-          headOnly: request.method === "HEAD",
-          rangeHeader: request.headers.range,
-          contentType: "image/png",
-          cacheControl: "no-store",
-        });
-        return;
-      }
-
-      if (subpath && subpath.segments.length === 1 && subpath.segments[0] === "bgm") {
-        if (request.method === "POST") {
-          const requestUrl = new URL(request.url, "http://127.0.0.1");
-          const fileName = String(requestUrl.searchParams.get("fileName") || "").trim();
-          if (!fileName) {
-            sendJson(response, 400, { error: "缺少 BGM 文件名参数 fileName。" });
-            return;
-          }
-          const bgmBuffer = await readRequestBuffer(request, MAX_BGM_BYTES);
-          try {
-            const saved = await saveProjectBgmFile(projectsDir, subpath.projectId, fileName, bgmBuffer);
-            sendJson(response, 200, {
-              ok: true,
-              projectId: saved.projectId,
-              fileName: saved.fileName,
-              storedName: saved.storedName,
-              sizeBytes: saved.sizeBytes,
-            });
-          } catch (bgmError) {
-            const statusCode = Number(bgmError?.statusCode) || 400;
-            sendJson(response, statusCode, {
-              error: bgmError instanceof Error ? bgmError.message : "BGM 上传失败。",
-            });
-          }
-          return;
-        }
-
-        if (request.method === "DELETE") {
-          const removed = await deleteProjectBgmFile(projectsDir, subpath.projectId);
-          sendJson(response, 200, {
-            ok: true,
-            projectId: subpath.projectId,
-            removed,
-          });
-          return;
-        }
-
-        if (request.method === "GET") {
-          const bgm = await resolveProjectBgmFile(projectsDir, subpath.projectId);
-          sendJson(response, 200, {
-            ok: true,
-            projectId: subpath.projectId,
-            hasBgm: Boolean(bgm),
-            fileName: bgm?.fileName || "",
-            sizeBytes: bgm?.sizeBytes || 0,
-          });
-          return;
-        }
-
-        sendText(response, 405, "Method not allowed");
-        return;
-      }
-
-      const projectId = extractProjectIdFromUrl(request.url, "/api/projects/");
-      if (!projectId) {
-        sendJson(response, 400, { error: "请求的项目 ID 无效。" });
-        return;
-      }
-
-      if (request.method === "GET") {
-        const entry = await loadStoredProject(projectsDir, projectId, {
-          fastRenderSnapshotsDir: resolveFastRenderSnapshotsDir(projectId),
-        });
-        if (!entry) {
-          sendJson(response, 404, { error: "未找到对应的服务端项目。" });
-          return;
-        }
-        sendJson(response, 200, {
-          ok: true,
-          ...entry,
-        });
-        return;
-      }
-
-      if (request.method === "DELETE") {
-        const deleted = await deleteProject(projectsDir, projectId);
-        if (!deleted) {
-          sendJson(response, 404, { error: "未找到要删除的服务端项目。" });
-          return;
-        }
-        sendJson(response, 200, {
-          ok: true,
-          id: projectId,
-        });
-        return;
-      }
-
-      sendText(response, 405, "Method not allowed");
-      return;
-    }
-
     if (request.method === "POST" && request.url === "/api/render/video-fast") {
       if (!ffmpegPath) {
         sendJson(response, 503, { error: "当前环境没有可用的 FFmpeg 渲染器。" });
@@ -2081,20 +1781,193 @@ const server = createServer(async (request, response) => {
       }
 
       const payload = await readJsonBody(request);
+      if (payload?.fromStoredProject === true) {
+        const projectId = String(payload.projectId || "").trim();
+        if (!isValidProjectId(projectId)) {
+          sendJson(response, 400, { error: "批量导出需要有效的服务端 projectId。" });
+          return;
+        }
+
+        const storedEntry = await loadStoredProject(projectsDir, projectId, {
+          fastRenderSnapshotsDir: resolveFastRenderSnapshotsDir(projectId),
+        });
+        if (!storedEntry?.project) {
+          sendJson(response, 404, { error: `未找到服务端项目：${projectId}` });
+          return;
+        }
+
+        const storedProject = storedEntry.project;
+        const storedSlides = Array.isArray(storedProject.slides) ? storedProject.slides : [];
+        if (storedSlides.length === 0) {
+          sendJson(response, 400, { error: `项目「${storedProject.title || projectId}」没有可渲染的幻灯片。` });
+          return;
+        }
+
+        const voiceProfile = resolveTtsVoiceProfile(storedProject.voiceId, {
+          qwenFixedVoice: storedProject.qwenFixedVoice,
+          ttsProvider: storedProject.ttsProvider,
+          edgeVoice: storedProject.edgeVoice,
+          customTtsVoice: storedProject.customTtsVoice,
+        });
+        const config = getAiConfig();
+        const ttsAvail = resolveTtsAvailability(voiceProfile, config);
+        if (!ttsAvail.available && !(ttsAvail.providerId === "qwen" && process.platform === "darwin")) {
+          sendJson(response, 501, {
+            error: `项目「${storedProject.title || projectId}」所选语音引擎（${ttsAvail.providerLabel}）不可用，请在 API 设置中完善配置或切换为 Edge 免费引擎。`,
+          });
+          return;
+        }
+
+        const fileName = replaceFileExtension(
+          String(payload.fileName || storedProject.title || projectId),
+          "mp4",
+        );
+        const title = String(storedProject.displayTitle || storedProject.title || projectId);
+        const sentencePauseMs = normalizePauseMs(storedProject.sentencePauseMs, DEFAULT_SENTENCE_PAUSE_MS);
+        const slidePauseMs = normalizePauseMs(storedProject.slidePauseMs, DEFAULT_SLIDE_PAUSE_MS);
+
+        const job = renderJobs.submit(
+          async (onProgress) => {
+            onProgress?.({
+              phase: "tts",
+              progress: 2,
+              message: `正在为「${title}」逐句生成旁白音频...`,
+            });
+            const speechAssets = await generateTtsAssets(
+              storedSlides.map((slide) => ({ id: slide.id, narration: slide.narration })),
+              voiceProfile,
+              (ttsProgress) => {
+                const ratio = Math.max(0, Math.min(1, Number(ttsProgress?.progress || 0)));
+                onProgress?.({
+                  phase: "tts",
+                  progress: 2 + ratio * 33,
+                  message: ttsProgress?.message || `正在生成旁白音频...`,
+                });
+              },
+              { sentencePauseMs, slidePauseMs },
+            );
+            const assetMap = new Map(speechAssets.map((asset) => [asset.slideId, asset]));
+            const slidePayloads = storedSlides.map((slide, index) => {
+              const asset = assetMap.get(slide.id);
+              if (!asset) {
+                throw new Error(`第 ${index + 1} 页缺少语音资源。`);
+              }
+              const durationSec = Math.max(0.2, Number(asset.durationSec) || Number(slide.durationSec) || 0.2);
+              const measuredCaptions =
+                Array.isArray(asset.captionSegments) && asset.captionSegments.length > 0 ? asset.captionSegments : null;
+              const captionSegments =
+                storedProject.subtitleEnabled !== false
+                  ? measuredCaptions || buildCaptionTimeline(slide.narration, durationSec)
+                  : [];
+              return {
+                index,
+                slideId: slide.id,
+                audioUrl: asset.url,
+                durationSec,
+                captionSegments,
+              };
+            });
+
+            const renderResult = await renderFastVideo(
+              {
+                projectId,
+                title: storedProject.title || title,
+                fileName,
+                exportMode: storedProject.videoExportMode || "compatible",
+                subtitleEnabled: storedProject.subtitleEnabled !== false,
+                captionStyleId: storedProject.captionStyleId || "clean-bottom",
+                transition: storedProject.transition || "none",
+                transitionDurationSec: storedProject.transitionDurationSec,
+                sentencePauseMs,
+                slidePauseMs,
+                bgmEnabled: Boolean(storedProject.bgmEnabled),
+                bgmVolume: storedProject.bgmVolume,
+                slides: slidePayloads,
+              },
+              {
+                onProgress(renderUpdate) {
+                  const subProgress = Math.max(0, Math.min(100, Number(renderUpdate?.progress || 0)));
+                  onProgress?.({
+                    phase: renderUpdate?.phase || "segments",
+                    progress: 35 + (subProgress / 100) * 64,
+                    message: renderUpdate?.message || "正在合成视频...",
+                  });
+                },
+              },
+            );
+
+            await saveProject(
+              projectsDir,
+              {
+                id: projectId,
+                project: storedProject,
+                videoExport: {
+                  fileName: renderResult.fileName,
+                  savedPath: renderResult.savedPath,
+                  downloadUrl: renderResult.downloadUrl,
+                  sizeBytes: renderResult.sizeBytes,
+                  mimeType: renderResult.mimeType,
+                  exportMode: renderResult.exportMode,
+                  mergeStrategy: renderResult.mergeStrategy,
+                  exportedAt: new Date().toISOString(),
+                },
+              },
+              { fastRenderSnapshotsDir: resolveFastRenderSnapshotsDir(projectId) },
+            ).catch(() => undefined);
+
+            return renderResult;
+          },
+          { projectId, title, fileName },
+        );
+
+        sendJson(response, 202, {
+          ok: true,
+          jobId: job.jobId,
+          projectId: job.projectId,
+          title: job.title,
+          fileName: job.fileName,
+          status: job.status,
+          progress: job.progress,
+          phase: job.phase,
+          queuePosition: job.queuePosition,
+          message: job.message,
+        });
+        return;
+      }
+
       const slides = Array.isArray(payload?.slides) ? payload.slides : [];
       if (slides.length === 0) {
         sendJson(response, 400, { error: "没有可用于合成视频的页面资源。" });
         return;
       }
 
-      const job = renderJobs.submit((onProgress) => renderFastVideo(payload, { onProgress }));
+      const job = renderJobs.submit(
+        (onProgress) => renderFastVideo(payload, { onProgress }),
+        {
+          projectId: String(payload.projectId || ""),
+          title: String(payload.title || payload.fileName || "未命名视频"),
+          fileName: String(payload.fileName || ""),
+        },
+      );
       sendJson(response, 202, {
         ok: true,
         jobId: job.jobId,
+        projectId: job.projectId,
+        title: job.title,
+        fileName: job.fileName,
         status: job.status,
         progress: job.progress,
         phase: job.phase,
+        queuePosition: job.queuePosition,
         message: job.message,
+      });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?")[0] === "/api/render/jobs") {
+      sendJson(response, 200, {
+        ok: true,
+        jobs: renderJobs.list(),
       });
       return;
     }
@@ -2114,37 +1987,6 @@ const server = createServer(async (request, response) => {
       }
 
       sendJson(response, 200, job);
-      return;
-    }
-
-    if (request.method === "GET" && request.url.split("?")[0] === "/api/exports") {
-      const files = await listExportFiles(downloadsDir);
-      sendJson(response, 200, { files });
-      return;
-    }
-
-    if ((request.method === "GET" || request.method === "HEAD") && request.url.split("?")[0].startsWith("/api/exports/")) {
-      const fileName = extractExportFileNameFromUrl(request.url);
-      if (!fileName) {
-        sendJson(response, 400, { error: "请求的视频文件名无效。" });
-        return;
-      }
-
-      const fileInfo = await resolveExportFile(downloadsDir, fileName);
-      if (!fileInfo) {
-        sendJson(response, 404, { error: "没有找到对应的成品视频文件。" });
-        return;
-      }
-
-      await streamFileWithRange(fileInfo.targetPath, response, {
-        headOnly: request.method === "HEAD",
-        rangeHeader: request.headers.range,
-        contentType: fileInfo.mimeType,
-        cacheControl: "no-store",
-        extraHeaders: {
-          "Content-Disposition": buildAttachmentContentDisposition(fileInfo.fileName),
-        },
-      });
       return;
     }
 
@@ -2184,6 +2026,11 @@ const server = createServer(async (request, response) => {
       return;
     }
 
+    if (request.url.startsWith("/api/")) {
+      sendJson(response, 404, { error: "未找到对应的接口路径。" });
+      return;
+    }
+
     if (request.method === "GET" || request.method === "HEAD") {
       await serveStatic(request.url, response, {
         headOnly: request.method === "HEAD",
@@ -2208,6 +2055,13 @@ const server = createServer(async (request, response) => {
 await loadLocalEnvFile(localEnvPath);
 await aiSettings.load();
 await bootstrapDirectories();
+scheduleDiskCleanup({
+  ttsCacheDir,
+  tmpVideoCacheDir: tempVideoDir,
+  nativePreviewDir: generatedNativePreviewDir,
+  ttsCacheMaxBytes: resolveTtsCacheMaxBytes(),
+  maxAgeMs: resolveCacheMaxAgeMs(),
+});
 server.listen(port, "127.0.0.1", () => {
   console.log(`PPT Video Studio dev server running at http://127.0.0.1:${server.address().port}`);
 });

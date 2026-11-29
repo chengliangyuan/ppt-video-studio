@@ -46,19 +46,19 @@ const sampleDeck = {
 test("buildProjectFromDeck creates editable slide drafts with narration", () => {
   const project = buildProjectFromDeck(sampleDeck, {
     sourceFileName: sampleDeck.fileName,
-    visualSourceFileName: "sample.pdf",
+    visualSourceFileName: sampleDeck.fileName,
     visualTrack: {
       id: "ppt-origin-visual",
-      strategy: "uploaded-pdf",
-      label: "用户上传 PDF 原稿",
-      summary: "PDF 已接管画面轨。",
+      strategy: "libreoffice-pdftoppm",
+      label: "服务端 LibreOffice + pdftoppm 直出",
+      summary: "服务端已基于 PPTX 直出原页画面。",
       status: "ready",
-      engine: "uploaded-pdf",
-      engineLabel: "用户上传 PDF 原稿",
+      engine: "libreoffice-pdftoppm",
+      engineLabel: "服务端 LibreOffice + pdftoppm 直出",
       approximate: false,
       fallbackLabel: "",
       warnings: [],
-      sourceFileName: "sample.pdf",
+      sourceFileName: sampleDeck.fileName,
     },
   });
 
@@ -67,15 +67,37 @@ test("buildProjectFromDeck creates editable slide drafts with narration", () => 
   assert.equal(project.qwenFixedVoice, "");
   assert.equal(project.videoExportMode, "compatible");
   assert.equal(project.contentSourceFileName, "sample.pptx");
-  assert.equal(project.visualSourceFileName, "sample.pdf");
+  assert.equal(project.visualSourceFileName, "sample.pptx");
   assert.equal(project.contentTrack.strategy, "pptx-xml");
-  assert.equal(project.visualTrack.strategy, "uploaded-pdf");
+  assert.equal(project.visualTrack.strategy, "libreoffice-pdftoppm");
   assert.match(project.slides[0].narration, /简要解读/);
   assert.equal(project.slides[1].sceneLabel, "目标拆解");
   assert.match(project.slides[1].narration, /以下几点/);
   assert.equal(project.slides[1].contentTrack.strategy, "pptx-xml");
-  assert.equal(project.visualTrack.sourceFileName, "sample.pdf");
+  assert.equal(project.visualTrack.sourceFileName, "sample.pptx");
   assert.equal(project.slides[1].visualTrack.status, "pending");
+});
+
+test("normalizeProjectDraft remains compatible with legacy uploaded-pdf manifests", () => {
+  const legacyPdfProject = {
+    id: "legacy-pdf-1",
+    sourceFileName: "legacy.pptx",
+    visualSourceFileName: "legacy.pdf",
+    visualTrack: {
+      id: "ppt-origin-visual",
+      strategy: "uploaded-pdf",
+      label: "用户上传 PDF 原稿",
+      engine: "uploaded-pdf",
+      pdfUrl: "/generated/native-preview/old/legacy.pdf",
+      sourceFileName: "legacy.pdf",
+    },
+    slides: [{ id: "s1", narration: "旧项目口播稿" }],
+  };
+
+  const normalized = normalizeProjectDraft(legacyPdfProject);
+  assert.equal(normalized.visualTrack.engine, "uploaded-pdf");
+  assert.equal(normalized.visualSourceFileName, "legacy.pdf");
+  assert.equal(normalized.slides.length, 1);
 });
 
 test("buildRenderPlan summarizes the whole render task", () => {

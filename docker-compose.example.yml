@@ -1,0 +1,48 @@
+# PPT Video Studio 独立 Docker Compose 部署示例
+#
+# 使用方式：
+#   cp docker-compose.example.yml docker-compose.yml
+#   docker compose up -d --build
+#
+# 说明：
+#   - 与懒猫微服 LPK 保持相同的 /lzcapp/var 持久化路径约定：
+#     /lzcapp/var/config    -> API 密钥与语音引擎设置（settings.json，权限 600）
+#     /lzcapp/var/projects  -> 服务端持久化项目与 1080p 页图快照
+#     /lzcapp/var/Downloads -> 导出的成品 MP4 视频
+#     /lzcapp/var/tts-cache -> 句级 TTS 缓存（默认上限 2GB，启动与每 24h 自动 LRU 淘汰）
+#     /lzcapp/var/fonts     -> 用户通过网页上传的自定义 .ttf / .otf 字体
+#   - 若需本地零成本离线配音，可取消下方 kokoro-tts 示例服务注释，
+#     并在网页「API 设置 -> 语音引擎 -> 自定义（OpenAI 兼容）」填写 http://kokoro-tts:8880。
+
+services:
+  ppt-video-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ppt-video-studio:prebuilt
+    container_name: ppt-video-studio
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      HOME: /lzcapp/var
+      PORT: "5173"
+      PPT_VIDEO_STUDIO_CONFIG_DIR: /lzcapp/var/config
+      # 若通过反向代理/自定义域名访问，请填写允许的主机名（逗号分隔）
+      # PPT_VIDEO_STUDIO_ALLOWED_HOSTS: pptvideo.example.com
+      # 磁盘自动清理阈值（可选）
+      PPT_VIDEO_STUDIO_TTS_CACHE_MAX_MB: "2048"
+      PPT_VIDEO_STUDIO_CACHE_MAX_AGE_DAYS: "7"
+    volumes:
+      - ppt_video_studio_var:/lzcapp/var
+
+  # 可选：本地 CPU 离线 TTS（Kokoro-FastAPI，OpenAI /v1/audio/speech 兼容）
+  # kokoro-tts:
+  #   image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+  #   container_name: ppt-kokoro-tts
+  #   restart: unless-stopped
+  #   expose:
+  #     - "8880"
+
+volumes:
+  ppt_video_studio_var:

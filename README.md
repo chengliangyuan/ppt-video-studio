@@ -1,10 +1,10 @@
 # PPT 转视频工作台
 
-本机运行的 PPTX/PDF 转视频工具。使用原始页面画面，配合可编辑口播稿、语音和逐句字幕生成 1080p 视频。
+本机运行的 PPTX 转视频工具。使用原始页面画面，配合可编辑口播稿、语音和逐句字幕生成 1080p 视频。
 
 ## 功能
 
-- 双文件导入：PPTX 提取标题、正文和备注，PDF 提供稳定的原页画面。
+- PPTX 单入口导入：PPTX 提取标题、正文和备注，并由服务端直出 1080p 原页高清画面。
 - 逐页润色及整套审校，支持人工编辑、保存与锁定口播稿。
 - 千问语音、声音选择、当前页试听、字幕预览。
 - FFmpeg 分段合成 MP4；支持快速模式和兼容模式。
@@ -24,7 +24,7 @@ npm start
 浏览器打开 <http://127.0.0.1:5173>。按 `Ctrl+C` 停止服务。安装时需要联网下载依赖和 FFmpeg 可执行文件。
 
 1. 点击右上角 **API 设置**，填写自己的 DeepSeek 和阿里云百炼（千问）密钥并保存。
-2. 选择 PPTX；建议同时选择由同一课件导出的 PDF，确认页码顺序一致。
+2. 选择或拖入 `.pptx` 课件文件，导入后由服务端自动生成 1080p 原页画面。
 3. 导入后检查内容，按需润色，人工审核口播稿并锁定已确认页面。
 4. 选择声音、试听和字幕样式，点击生成视频。
 5. 成品保存到当前系统用户的 `Downloads` 目录，页面显示实际路径。
@@ -48,6 +48,14 @@ npm run release:prepare
 ```
 
 发布整理脚本只复制白名单中的源码、测试和文档到 `.release/ppt-video-studio`。它不复制 Git 历史、课件、视频、缓存、密钥、字体包或第三方软件运行时；目标目录已存在时会停止。
+
+## 预构建 Docker 镜像与懒猫微服 LPK 的关系
+
+仓库根目录提供 `Dockerfile` 与 `docker-compose.example.yml`：
+
+- **预装依赖**：基于 `node:22-bookworm` 预先安装 `libreoffice-nogui`、`poppler-utils`（`pdftoppm`）、`ffmpeg` 与四组中英文度量兼容字体（`fonts-noto-cjk`、`fonts-liberation`、`fonts-crosextra-carlito`、`fonts-crosextra-caladea`、`fonts-wqy-zenhei`），目录结构与懒猫微服 `run.sh`（`/lzcapp/var/app`、`/lzcapp/var/config`、`HOME=/lzcapp/var`）保持一致。
+- **与懒猫微服 LPK 兼容**：部署侧可按需将预构建镜像推送至镜像仓库并在 `manifest.yml` 中采用，届时 `run.sh` 检测到 `soffice` 与 `pdftoppm` 均已就绪会自动跳过冷启动 `apt-get`，实现秒级启动；若部署侧仍沿用官方 `node:22-bookworm`，现有 `run.sh` 中的 `apt-get` 兜底安装逻辑保持不变，互不冲突。
+- **可选本地自建 TTS**：在「API 设置 -> 语音引擎 -> 自定义（OpenAI 兼容）」中可填入本地 `Kokoro-FastAPI` 等兼容 `/v1/audio/speech` 服务的地址（如 `http://kokoro-tts:8880`，API Key 可留空）。
 
 ## 项目结构
 

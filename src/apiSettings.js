@@ -1,11 +1,17 @@
+import { EDGE_TTS_VOICES } from "./studioModel.js";
+
 export async function openApiSettings(onSaved) {
   if (document.querySelector(".api-settings-dialog")) return;
+  const edgeVoiceOptionsHtml = EDGE_TTS_VOICES.map(
+    (voice) => `<option value="${voice.id}">${voice.name} (${voice.id})</option>`,
+  ).join("");
+
   const dialog = document.createElement("dialog");
   dialog.className = "api-settings-dialog";
   dialog.setAttribute("aria-labelledby", "api-settings-title");
   dialog.innerHTML = `
     <form class="api-settings-form" autocomplete="off">
-      <div class="panel-head"><h2 id="api-settings-title">API 设置</h2><button type="button" class="mini-button" data-close>关闭</button></div>
+      <div class="panel-head"><h2 id="api-settings-title">API 与语音引擎设置</h2><button type="button" class="mini-button" data-close>关闭</button></div>
       <p>密钥仅保存在这台电脑的用户配置目录，不写入项目、草稿或导出方案。留空保留已有密钥。</p>
       <fieldset disabled>
         <legend>DeepSeek · 口播稿润色</legend>
@@ -18,15 +24,52 @@ export async function openApiSettings(onSaved) {
         </div>
       </fieldset>
       <fieldset disabled>
-        <legend>千问 / 阿里云百炼 · 语音与备用润色</legend>
+        <legend>千问 / 阿里云百炼 · 语音、视觉写稿与备用润色</legend>
         <label class="field"><span data-status="qwen">API Key</span><input type="password" name="dashscopeApiKey" autocomplete="new-password" maxlength="512" placeholder="填写或替换密钥（中国内地服务）" /></label>
         <label class="api-clear"><input type="checkbox" name="clearQwenKey" />删除已保存的千问密钥</label>
         <div class="api-settings-grid">
           <label class="field"><span>文字模型 ID</span><input name="qwenTextModel" maxlength="128" /></label>
-          <label class="field"><span>语音模型 ID</span><input name="qwenTtsModel" maxlength="128" /></label>
+          <label class="field"><span>视觉模型 ID（图文页看图写稿）</span><input name="qwenVlModel" maxlength="128" placeholder="qwen-vl-plus" /></label>
         </div>
-        <label class="field"><span>默认声音 ID（项目内声音选择优先）</span><input name="qwenTtsVoice" maxlength="128" /></label>
-        <label class="field"><span>默认语音风格指令（仅 instruct 模型支持）</span><textarea name="qwenTtsInstructions" rows="3" maxlength="4000"></textarea></label>
+        <label class="field"><span>图文页触发看图写稿的正文字数阈值（默认 30 字）</span><input type="number" name="visionMinTextLength" min="0" max="500" step="5" /></label>
+      </fieldset>
+      <fieldset disabled>
+        <legend>语音引擎（TTS）· 全局默认</legend>
+        <label class="field">
+          <span>语音引擎</span>
+          <select name="ttsProvider" data-tts-provider-select>
+            <option value="qwen">千问（阿里云百炼，默认）</option>
+            <option value="edge">Edge（微软免费神经语音，免 API Key）</option>
+            <option value="custom">自定义（OpenAI /v1/audio/speech 兼容）</option>
+          </select>
+        </label>
+        <p class="api-settings-note">项目右侧栏也可按单个课件覆盖全局默认语音引擎与音色。</p>
+
+        <div class="tts-provider-panel" data-tts-panel="qwen">
+          <div class="api-settings-grid">
+            <label class="field"><span>千问语音模型 ID</span><input name="qwenTtsModel" maxlength="128" /></label>
+            <label class="field"><span>千问默认声音 ID</span><input name="qwenTtsVoice" maxlength="128" /></label>
+          </div>
+          <label class="field"><span>默认语音风格指令（仅 instruct 模型支持）</span><textarea name="qwenTtsInstructions" rows="3" maxlength="4000"></textarea></label>
+        </div>
+
+        <div class="tts-provider-panel" data-tts-panel="edge" hidden>
+          <div class="api-settings-grid">
+            <label class="field"><span>Edge 中文音色</span><select name="edgeTtsVoice">${edgeVoiceOptionsHtml}</select></label>
+            <label class="field"><span>Edge 语速（如 +0%、+10%、-10%）</span><input name="edgeTtsRate" maxlength="16" placeholder="+0%" /></label>
+          </div>
+          <p class="api-settings-note">Edge 语音通过微软在线端点免费合成，需服务器可访问外网；网络异常时会明确报错并提示切换回千问。</p>
+        </div>
+
+        <div class="tts-provider-panel" data-tts-panel="custom" hidden>
+          <label class="field"><span>接口地址 Base URL（自动拼接 /v1/audio/speech）</span><input name="customTtsBaseUrl" maxlength="512" placeholder="例如 http://127.0.0.1:8880" /></label>
+          <div class="api-settings-grid">
+            <label class="field"><span>模型 ID（如 kokoro / tts-1）</span><input name="customTtsModel" maxlength="128" placeholder="kokoro" /></label>
+            <label class="field"><span>音色 ID（如 zf_xiaoxiao / alloy）</span><input name="customTtsVoice" maxlength="128" placeholder="zf_xiaoxiao" /></label>
+          </div>
+          <label class="field"><span data-status="customTts">API Key（可选，本地引擎可留空）</span><input type="password" name="customTtsApiKey" autocomplete="new-password" maxlength="512" placeholder="可选；本地 Kokoro-FastAPI 通常可留空" /></label>
+          <label class="api-clear"><input type="checkbox" name="clearCustomTtsKey" />删除已保存的自定义 TTS 密钥</label>
+        </div>
       </fieldset>
       <fieldset data-font-section>
         <legend>自定义字体（LibreOffice 服务端直出渲染）</legend>
@@ -51,6 +94,20 @@ export async function openApiSettings(onSaved) {
   const fontUploadButton = dialog.querySelector("[data-font-upload]");
   const fontStatus = dialog.querySelector("[data-font-status]");
   const fontList = dialog.querySelector("[data-font-list]");
+  const ttsProviderSelect = dialog.querySelector("[data-tts-provider-select]");
+  const ttsPanels = Array.from(dialog.querySelectorAll("[data-tts-panel]"));
+
+  function syncTtsProviderPanels(providerValue) {
+    const active = providerValue || ttsProviderSelect?.value || "qwen";
+    ttsPanels.forEach((panel) => {
+      panel.hidden = panel.getAttribute("data-tts-panel") !== active;
+    });
+  }
+
+  ttsProviderSelect?.addEventListener("change", () => {
+    syncTtsProviderPanels(ttsProviderSelect.value);
+  });
+
   dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { form.reset(); dialog.remove(); });
 
@@ -119,14 +176,23 @@ export async function openApiSettings(onSaved) {
   function populate(settings) {
     for (const [name, value] of Object.entries(settings)) {
       const input = form.elements.namedItem(name);
-      if (input && typeof value === "string") input.value = value;
+      if (input && (typeof value === "string" || typeof value === "number")) {
+        input.value = String(value);
+      }
     }
     form.elements.deepseekApiKey.value = "";
     form.elements.dashscopeApiKey.value = "";
+    if (form.elements.customTtsApiKey) form.elements.customTtsApiKey.value = "";
     form.elements.clearDeepseekKey.checked = false;
     form.elements.clearQwenKey.checked = false;
+    if (form.elements.clearCustomTtsKey) form.elements.clearCustomTtsKey.checked = false;
     dialog.querySelector('[data-status="deepseek"]').textContent = `API Key · ${settings.deepseekConfigured ? "已配置" : "未配置"}`;
     dialog.querySelector('[data-status="qwen"]').textContent = `API Key · ${settings.qwenConfigured ? "已配置" : "未配置"}`;
+    const customKeyLabel = dialog.querySelector('[data-status="customTts"]');
+    if (customKeyLabel) {
+      customKeyLabel.textContent = `API Key（可选） · ${settings.customTtsApiKeyConfigured ? "已配置" : "未配置"}`;
+    }
+    syncTtsProviderPanels(settings.ttsProvider || "qwen");
   }
 
   form.addEventListener("submit", async (event) => {
@@ -135,6 +201,7 @@ export async function openApiSettings(onSaved) {
     const patch = Object.fromEntries(new FormData(form));
     patch.clearDeepseekKey = form.elements.clearDeepseekKey.checked;
     patch.clearQwenKey = form.elements.clearQwenKey.checked;
+    patch.clearCustomTtsKey = Boolean(form.elements.clearCustomTtsKey?.checked);
     status.textContent = "正在保存...";
     try {
       const response = await fetch("/api/settings", {
@@ -145,7 +212,7 @@ export async function openApiSettings(onSaved) {
       const settings = await response.json();
       if (!response.ok) throw new Error(settings.error || "保存失败。");
       populate(settings);
-      onSaved?.();
+      onSaved?.({ type: "settings", settings });
       status.textContent = "设置已保存，立即生效。密钥不会回传到页面。";
     } catch (error) {
       status.textContent = error.message || "无法连接本机服务。";
@@ -160,7 +227,7 @@ export async function openApiSettings(onSaved) {
     populate(await response.json());
     dialog.querySelectorAll("fieldset").forEach((fieldset) => { fieldset.disabled = false; });
     saveButton.disabled = false;
-    status.textContent = "模型 ID 可按服务商控制台的可用模型填写。";
+    status.textContent = "模型 ID 与语音引擎可随时切换；Edge 免费引擎无需密钥。";
   } catch (error) {
     status.textContent = error.message;
   }
