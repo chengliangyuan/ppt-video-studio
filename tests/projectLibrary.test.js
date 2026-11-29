@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildCompletedProjectSummary, buildDraftSnapshotRecordId, sortCompletedProjects } from "../src/projectLibrary.js";
+import {
+  buildCompletedProjectSummary,
+  buildDraftSnapshotRecordId,
+  buildProjectCoverUrl,
+  sortCompletedProjects,
+} from "../src/projectLibrary.js";
 
 test("buildCompletedProjectSummary summarizes completed project metadata and normalizes legacy qwen provider", () => {
   const summary = buildCompletedProjectSummary(
@@ -61,4 +66,13 @@ test("sortCompletedProjects keeps newest project first", () => {
 
 test("buildDraftSnapshotRecordId scopes draft snapshots by project and slide index", () => {
   assert.equal(buildDraftSnapshotRecordId("project-123", 7), "current-draft:project-123:7");
+});
+
+test("buildProjectCoverUrl returns versioned snapshot 0001 URL only when snapshots exist", () => {
+  assert.equal(
+    buildProjectCoverUrl({ id: "proj-1", snapshotCount: 3, savedAt: "2026-11-30T01:00:00.000Z" }),
+    "/api/projects/proj-1/snapshots/0001.png?v=2026-11-30T01%3A00%3A00.000Z",
+  );
+  assert.equal(buildProjectCoverUrl({ id: "proj-1", snapshotCount: 0 }), "");
+  assert.equal(buildProjectCoverUrl({ id: "", snapshotCount: 2 }), "");
 });

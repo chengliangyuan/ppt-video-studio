@@ -55,3 +55,42 @@ test("settings HTTP flow persists without exposing secrets or contacting provide
   assert.equal((await fs.readFile(path.join(directory, "settings.json"), "utf8")).includes("test-http-secret"), false);
   assert.equal((await fs.readFile(path.join(directory, "settings.json"), "utf8")).includes("azure-http-secret"), false);
 });
+
+test("settings HTTP persists importScriptMode and rejects out-of-domain values", { timeout: 20000 }, async (t) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ppt-http-import-mode-"));
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const server = spawn(process.execPath, ["server/devServer.mjs"], {
+    cwd: root,
+    env: { ...process.env, PORT: "0", PPT_VIDEO_STUDIO_CONFIG_DIR: directory },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((resolve) => server.once("exit", resolve));
+  t.after(async () => { server.kill(); await exited; await fs.rm(directory, { recursive: true, force: true }); });
+  const base = await new Promise((resolve, reject) => {
+    let output = "";
+    server.stdout.on("data", (data) => {
+      output += data;
+      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/u);
+      if (match) resolve(match[0]);
+    });
+    server.once("error", reject);
+    server.once("exit", () => reject(new Error("Test server exited before startup")));
+  });
+  const send = (body) => fetch(`${base}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-PPT-Studio-Settings": "1" },
+    body: JSON.stringify(body),
+  });
+
+  const initial = await (await fetch(`${base}/api/settings`)).json();
+  assert.equal(initial.importScriptMode, "ask");
+
+  const updated = await (await send({ importScriptMode: "refine" })).json();
+  assert.equal(updated.importScriptMode, "refine");
+
+  const badRes = await send({ importScriptMode: "unknown" });
+  assert.equal(badRes.status, 400);
+
+  const afterBad = await (await fetch(`${base}/api/settings`)).json();
+  assert.equal(afterBad.importScriptMode, "refine");
+});

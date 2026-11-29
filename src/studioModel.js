@@ -620,6 +620,18 @@ export function buildProjectFromDeck(deck, options = {}) {
     buildPendingVisualTrack({
       sourceFileName: visualSourceFileName,
     });
+  const globalDefaults = options.aiSettings && typeof options.aiSettings === "object" ? options.aiSettings : null;
+  const inheritedTemplate = globalDefaults?.narrationTemplate || DEFAULT_NARRATION_TEMPLATE;
+  const inheritedLength = globalDefaults?.narrationLength || DEFAULT_NARRATION_LENGTH;
+  const inheritedCustomPrompt = String(globalDefaults?.narrationCustomPrompt || "");
+  const inheritedVisionEnabled =
+    globalDefaults && globalDefaults.visionScriptEnabled !== undefined
+      ? String(globalDefaults.visionScriptEnabled).toLowerCase() === "true" || globalDefaults.visionScriptEnabled === true
+      : false;
+  const inheritedVisionMinLen =
+    globalDefaults && globalDefaults.visionMinTextLength !== undefined && Number.isFinite(Number(globalDefaults.visionMinTextLength))
+      ? Number(globalDefaults.visionMinTextLength)
+      : DEFAULT_VISION_MIN_TEXT_LENGTH;
 
   return normalizeProjectDraft({
     id: `project-${Date.now()}`,
@@ -633,11 +645,11 @@ export function buildProjectFromDeck(deck, options = {}) {
     ttsProvider: "",
     edgeVoice: "",
     customTtsVoice: "",
-    narrationTemplate: DEFAULT_NARRATION_TEMPLATE,
-    narrationLength: DEFAULT_NARRATION_LENGTH,
-    narrationCustomPrompt: "",
-    visionScriptEnabled: false,
-    visionMinTextLength: DEFAULT_VISION_MIN_TEXT_LENGTH,
+    narrationTemplate: inheritedTemplate,
+    narrationLength: inheritedLength,
+    narrationCustomPrompt: inheritedCustomPrompt,
+    visionScriptEnabled: inheritedVisionEnabled,
+    visionMinTextLength: inheritedVisionMinLen,
     captionStyleId: "clean-bottom",
     videoExportMode: DEFAULT_VIDEO_EXPORT_MODE,
     transition: DEFAULT_TRANSITION,

@@ -69,8 +69,10 @@ import {
   resolveTtsAvailability,
 } from "./tts/index.mjs";
 import {
+  getDiskUsage,
   resolveCacheMaxAgeMs,
   resolveTtsCacheMaxBytes,
+  runDiskCleanup,
   scheduleDiskCleanup,
 } from "./diskCleanup.mjs";
 
@@ -1659,6 +1661,59 @@ const server = createServer(async (request, response) => {
         pdftoppmAvailable: Boolean(pdftoppmPath),
         pdftoppmPath,
         fontAssets: fontAssetStatus,
+      });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?")[0] === "/api/disk/usage") {
+      const usage = await getDiskUsage({
+        downloadsDir,
+        ttsCacheDir,
+        tmpVideoCacheDir: tempVideoDir,
+        nativePreviewDir: generatedNativePreviewDir,
+      });
+      sendJson(response, 200, {
+        ok: true,
+        ...usage,
+      });
+      return;
+    }
+
+    if (request.method === "POST" && request.url.split("?")[0] === "/api/disk/cleanup") {
+      const result = await runDiskCleanup({
+        ttsCacheDir,
+        tmpVideoCacheDir: tempVideoDir,
+        nativePreviewDir: generatedNativePreviewDir,
+        ttsCacheMaxBytes: resolveTtsCacheMaxBytes(),
+        maxAgeMs: resolveCacheMaxAgeMs(),
+      });
+      const usage = await getDiskUsage({
+        downloadsDir,
+        ttsCacheDir,
+        tmpVideoCacheDir: tempVideoDir,
+        nativePreviewDir: generatedNativePreviewDir,
+      });
+      sendJson(response, 200, {
+        ok: true,
+        totalDeleted: result.totalDeleted,
+        totalFreedBytes: result.totalFreedBytes,
+        ttsCache: {
+          scannedFiles: result.ttsCache.scannedFiles,
+          deletedFiles: result.ttsCache.deletedFiles,
+          freedBytes: result.ttsCache.freedBytes,
+          remainingBytes: result.ttsCache.remainingBytes,
+        },
+        tmpVideoCache: {
+          scannedEntries: result.tmpVideoCache.scannedEntries,
+          deletedEntries: result.tmpVideoCache.deletedEntries,
+          freedBytes: result.tmpVideoCache.freedBytes,
+        },
+        nativePreview: {
+          scannedEntries: result.nativePreview.scannedEntries,
+          deletedEntries: result.nativePreview.deletedEntries,
+          freedBytes: result.nativePreview.freedBytes,
+        },
+        usage,
       });
       return;
     }

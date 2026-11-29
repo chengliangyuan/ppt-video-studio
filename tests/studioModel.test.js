@@ -342,3 +342,22 @@ test("collectNarrationRefinementCandidates skips locked slides for batch refinem
   assert.equal(singleSelection.slides[0].id, "slide-1");
   assert.equal(singleSelection.skippedLockedCount, 0);
 });
+
+test("buildProjectFromDeck inherits global aiSettings defaults when provided", () => {
+  const project = buildProjectFromDeck(sampleDeck, {
+    sourceFileName: sampleDeck.fileName,
+    aiSettings: {
+      narrationTemplate: "custom",
+      narrationLength: "detailed",
+      narrationCustomPrompt: "请用金融分析师口吻解读。",
+      visionScriptEnabled: "true",
+      visionMinTextLength: "45",
+    },
+  });
+
+  assert.equal(project.narrationTemplate, "custom");
+  assert.equal(project.narrationLength, "detailed");
+  assert.equal(project.narrationCustomPrompt, "请用金融分析师口吻解读。");
+  assert.equal(project.visionScriptEnabled, true);
+  assert.equal(project.visionMinTextLength, 45);
+});

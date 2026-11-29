@@ -26,7 +26,9 @@ const fields = {
   narrationCustomPrompt: "NARRATION_CUSTOM_PROMPT",
   visionScriptEnabled: "VISION_SCRIPT_ENABLED",
   visionMinTextLength: "VISION_MIN_TEXT_LENGTH",
+  importScriptMode: "IMPORT_SCRIPT_MODE",
 };
+const VALID_IMPORT_SCRIPT_MODES = new Set(["ask", "vision", "refine", "manual"]);
 const secretFields = new Set(["deepseekApiKey", "dashscopeApiKey", "azureKey", "customTtsApiKey"]);
 const multilineFields = new Set(["narrationCustomPrompt"]);
 
@@ -86,6 +88,14 @@ export function createAiSettingsStore(directory = process.env.PPT_VIDEO_STUDIO_C
       if (secretFields.has(key) && !value) continue;
       if (!isMultiline && /[\r\n\0]/u.test(value)) throw new Error("设置不能包含换行。");
       if (isMultiline && /\0/u.test(value)) throw new Error("设置不能包含空字符。");
+      if (key === "importScriptMode") {
+        const normalizedMode = value.toLowerCase();
+        if (normalizedMode && !VALID_IMPORT_SCRIPT_MODES.has(normalizedMode)) {
+          throw new Error("导入讲稿默认模式无效，仅支持 ask、vision、refine、manual。");
+        }
+        next[key] = normalizedMode;
+        continue;
+      }
       next[key] = value;
     }
     if (String(next.ttsProvider || "").trim().toLowerCase() === "qwen") {

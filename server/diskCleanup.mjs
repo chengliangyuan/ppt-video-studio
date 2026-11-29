@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { listExportFiles } from "./exportsStore.mjs";
 
 export const DEFAULT_TTS_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 export const DEFAULT_CACHE_MAX_AGE_DAYS = 7;
@@ -283,5 +284,48 @@ export function scheduleDiskCleanup({
   return {
     timer,
     runNow,
+  };
+}
+
+/**
+ * 统计成品目录与各缓存目录的磁盘占用（字节）。
+ */
+export async function getDiskUsage({
+  downloadsDir = "",
+  ttsCacheDir = "",
+  tmpVideoCacheDir = "",
+  nativePreviewDir = "",
+} = {}) {
+  const [exportFiles, ttsStats, tmpVideoStats, nativePreviewStats] = await Promise.all([
+    downloadsDir ? listExportFiles(downloadsDir).catch(() => []) : Promise.resolve([]),
+    ttsCacheDir ? computePathStatsRecursive(ttsCacheDir) : Promise.resolve({ sizeBytes: 0, latestMtimeMs: 0 }),
+    tmpVideoCacheDir ? computePathStatsRecursive(tmpVideoCacheDir) : Promise.resolve({ sizeBytes: 0, latestMtimeMs: 0 }),
+    nativePreviewDir ? computePathStatsRecursive(nativePreviewDir) : Promise.resolve({ sizeBytes: 0, latestMtimeMs: 0 }),
+  ]);
+
+  const exportsSizeBytes = exportFiles.reduce((sum, item) => sum + (Number(item?.sizeBytes) || 0), 0);
+  const ttsCacheBytes = Number(ttsStats?.sizeBytes) || 0;
+  const tmpVideoCacheBytes = Number(tmpVideoStats?.sizeBytes) || 0;
+  const nativePreviewBytes = Number(nativePreviewStats?.sizeBytes) || 0;
+  const cacheTotalBytes = ttsCacheBytes + tmpVideoCacheBytes + nativePreviewBytes;
+
+  return {
+    exports: {
+      fileCount: exportFiles.length,
+      sizeBytes: exportsSizeBytes,
+    },
+    caches: {
+      ttsCache: {
+        sizeBytes: ttsCacheBytes,
+      },
+      tmpVideoCache: {
+        sizeBytes: tmpVideoCacheBytes,
+      },
+      nativePreview: {
+        sizeBytes: nativePreviewBytes,
+      },
+      totalBytes: cacheTotalBytes,
+    },
+    totalBytes: exportsSizeBytes + cacheTotalBytes,
   };
 }

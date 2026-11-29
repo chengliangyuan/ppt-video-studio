@@ -13,6 +13,7 @@ const DEFAULT_CUSTOM_TTS_VOICE = "zf_xiaoxiao";
 const DEFAULT_NARRATION_TEMPLATE = "training";
 const DEFAULT_NARRATION_LENGTH = "standard";
 const DEFAULT_VISION_MIN_TEXT_LENGTH = 30;
+const DEFAULT_IMPORT_SCRIPT_MODE = "ask";
 const RATE_LIMIT_BASE_DELAY_MS = 2500;
 const RATE_LIMIT_MAX_DELAY_MS = 30000;
 const RATE_LIMIT_MAX_RETRIES = 5;
@@ -103,6 +104,14 @@ function normalizeVisionMinTextLengthSetting(value) {
   return String(DEFAULT_VISION_MIN_TEXT_LENGTH);
 }
 
+function normalizeImportScriptModeSetting(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  if (["ask", "vision", "refine", "manual"].includes(normalized)) {
+    return normalized;
+  }
+  return DEFAULT_IMPORT_SCRIPT_MODE;
+}
+
 export function getAiConfig(env = runtimeAiSettings) {
   const azureKey = String(env.AZURE_SPEECH_KEY || "").trim();
   const azureRegion = String(env.AZURE_SPEECH_REGION || "").trim().toLowerCase();
@@ -131,6 +140,7 @@ export function getAiConfig(env = runtimeAiSettings) {
     narrationCustomPrompt: env.NARRATION_CUSTOM_PROMPT || "",
     visionScriptEnabled: String(env.VISION_SCRIPT_ENABLED || "").toLowerCase() === "true" ? "true" : "false",
     visionMinTextLength: normalizeVisionMinTextLengthSetting(env.VISION_MIN_TEXT_LENGTH),
+    importScriptMode: normalizeImportScriptModeSetting(env.IMPORT_SCRIPT_MODE),
   };
 }
 

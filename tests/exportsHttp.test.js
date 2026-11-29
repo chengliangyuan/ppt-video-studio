@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildAttachmentContentDisposition,
+  deleteExportFile,
   extractExportFileNameFromUrl,
   isAllowedExportFileName,
   listExportFiles,
@@ -167,4 +168,82 @@ test("exports HTTP endpoints list, stream with Range + attachment, and reject tr
   if (process.platform !== "win32") {
     assert.equal((await fetch(`${base}/api/exports/linked.mp4`)).status, 404);
   }
+});
+
+test("DELETE /api/exports/:fileName removes valid export and rejects traversal, symlinks and missing files", { timeout: 20000 }, async (t) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ppt-exports-delete-"));
+  const exportsDir = path.join(directory, "Downloads");
+  const configDir = path.join(directory, "config");
+  await fs.mkdir(exportsDir, { recursive: true });
+  await fs.mkdir(configDir, { recursive: true });
+
+  const chineseName = "待删除课程 02.mp4";
+  const targetPath = path.join(exportsDir, chineseName);
+  const outsidePath = path.join(directory, "outside.mp4");
+  await fs.writeFile(targetPath, Buffer.from("video-bytes-to-delete"));
+  await fs.writeFile(outsidePath, Buffer.from("outside-must-survive"));
+  if (process.platform !== "win32") {
+    await fs.symlink(outsidePath, path.join(exportsDir, "linked.mp4"));
+  }
+
+  // Unit check: deleteExportFile rejects bad names without throwing
+  assert.equal(await deleteExportFile(exportsDir, "../outside.mp4"), null);
+  assert.equal(await deleteExportFile(exportsDir, "missing.mp4"), null);
+
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const server = spawn(process.execPath, ["server/devServer.mjs"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: "0",
+      PPT_VIDEO_STUDIO_CONFIG_DIR: configDir,
+      PPT_VIDEO_STUDIO_EXPORTS_DIR: exportsDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((resolve) => server.once("exit", resolve));
+  t.after(async () => {
+    server.kill();
+    await exited;
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  const base = await new Promise((resolve, reject) => {
+    let output = "";
+    server.stdout.on("data", (data) => {
+      output += data;
+      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/u);
+      if (match) resolve(match[0]);
+    });
+    server.once("error", reject);
+    server.once("exit", () => reject(new Error("Test server exited before startup")));
+  });
+
+  // Invalid / traversal / non-video -> 400
+  assert.equal((await fetch(`${base}/api/exports/..%2foutside.mp4`, { method: "DELETE" })).status, 400);
+  assert.equal((await fetch(`${base}/api/exports/.hidden.mp4`, { method: "DELETE" })).status, 400);
+  assert.equal((await fetch(`${base}/api/exports/notes.txt`, { method: "DELETE" })).status, 400);
+
+  // Escaping symlink -> 404 and outside target untouched
+  if (process.platform !== "win32") {
+    assert.equal((await fetch(`${base}/api/exports/linked.mp4`, { method: "DELETE" })).status, 404);
+    assert.equal((await fs.readFile(outsidePath, "utf8")), "outside-must-survive");
+  }
+
+  // Valid delete -> 200
+  const deleteRes = await fetch(`${base}/api/exports/${encodeURIComponent(chineseName)}`, { method: "DELETE" });
+  assert.equal(deleteRes.status, 200);
+  const deletePayload = await deleteRes.json();
+  assert.equal(deletePayload.ok, true);
+  assert.equal(deletePayload.fileName, chineseName);
+  assert.equal(deletePayload.sizeBytes, Buffer.byteLength("video-bytes-to-delete"));
+
+  // Second delete -> 404
+  const secondRes = await fetch(`${base}/api/exports/${encodeURIComponent(chineseName)}`, { method: "DELETE" });
+  assert.equal(secondRes.status, 404);
+
+  // List is now empty
+  const listRes = await fetch(`${base}/api/exports`);
+  const listPayload = await listRes.json();
+  assert.equal(listPayload.files.length, 0);
 });

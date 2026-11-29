@@ -147,3 +147,26 @@ export async function listExportFiles(downloadsDir) {
 
   return resolved.map(({ mtimeMs, ...item }) => item);
 }
+
+export async function deleteExportFile(downloadsDir, fileName) {
+  const fileInfo = await resolveExportFile(downloadsDir, fileName);
+  if (!fileInfo) {
+    return null;
+  }
+
+  try {
+    const realDir = await fs.realpath(downloadsDir);
+    const candidatePath = path.join(realDir, fileName);
+    const lstat = await fs.lstat(candidatePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      return null;
+    }
+    await fs.unlink(candidatePath);
+    return fileInfo;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}

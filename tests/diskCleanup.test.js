@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_CACHE_MAX_AGE_MS,
   DEFAULT_TTS_CACHE_MAX_BYTES,
+  getDiskUsage,
   pruneExpiredCacheEntries,
   pruneTtsCacheLru,
   resolveCacheMaxAgeMs,
@@ -170,4 +173,117 @@ test("runDiskCleanup cleans cache dirs, logs summary, and NEVER touches projects
   assert.equal(await fs.readFile(settingsJson, "utf8"), '{"ttsProvider":"edge"}');
   // Fresh preview must remain
   assert.equal(await fs.readFile(freshPrevFile, "utf8"), "{}");
+});
+
+test("getDiskUsage reports exports and cache directory byte totals accurately", async (t) => {
+  const root = await fs.mkdtemp(path.join(tmpdir(), "ppt-disk-usage-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const downloadsDir = path.join(root, "Downloads");
+  const ttsCacheDir = path.join(root, "tts-cache");
+  const tmpVideoCacheDir = path.join(root, ".tmp-video-cache");
+  const nativePreviewDir = path.join(root, "native-preview");
+
+  await Promise.all([
+    fs.mkdir(downloadsDir, { recursive: true }),
+    fs.mkdir(ttsCacheDir, { recursive: true }),
+    fs.mkdir(tmpVideoCacheDir, { recursive: true }),
+    fs.mkdir(nativePreviewDir, { recursive: true }),
+  ]);
+
+  await fs.writeFile(path.join(downloadsDir, "course.mp4"), Buffer.alloc(4096, 1));
+  await fs.writeFile(path.join(downloadsDir, "notes.txt"), Buffer.alloc(999, 2)); // non-video ignored
+  await fs.writeFile(path.join(ttsCacheDir, "a.wav"), Buffer.alloc(1200, 3));
+  await fs.writeFile(path.join(tmpVideoCacheDir, "seg.mp4"), Buffer.alloc(800, 4));
+  await fs.writeFile(path.join(nativePreviewDir, "p.png"), Buffer.alloc(500, 5));
+
+  const usage = await getDiskUsage({
+    downloadsDir,
+    ttsCacheDir,
+    tmpVideoCacheDir,
+    nativePreviewDir,
+  });
+
+  assert.equal(usage.exports.fileCount, 1);
+  assert.equal(usage.exports.sizeBytes, 4096);
+  assert.equal(usage.caches.ttsCache.sizeBytes, 1200);
+  assert.equal(usage.caches.tmpVideoCache.sizeBytes, 800);
+  assert.equal(usage.caches.nativePreview.sizeBytes, 500);
+  assert.equal(usage.caches.totalBytes, 2500);
+  assert.equal(usage.totalBytes, 6596);
+});
+
+test("HTTP GET /api/disk/usage and POST /api/disk/cleanup report usage and trigger cache cleanup without touching exports", { timeout: 20000 }, async (t) => {
+  const rootDir = await fs.mkdtemp(path.join(tmpdir(), "ppt-disk-http-"));
+  const exportsDir = path.join(rootDir, "Downloads");
+  const configDir = path.join(rootDir, "config");
+  const ttsCacheDir = path.join(rootDir, "tts-cache");
+  await Promise.all([
+    fs.mkdir(exportsDir, { recursive: true }),
+    fs.mkdir(configDir, { recursive: true }),
+    fs.mkdir(ttsCacheDir, { recursive: true }),
+  ]);
+
+  const exportFile = path.join(exportsDir, "keep-me.mp4");
+  await fs.writeFile(exportFile, Buffer.alloc(3000, 7));
+
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const server = spawn(process.execPath, ["server/devServer.mjs"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: "0",
+      PPT_VIDEO_STUDIO_CONFIG_DIR: configDir,
+      PPT_VIDEO_STUDIO_EXPORTS_DIR: exportsDir,
+      PPT_VIDEO_STUDIO_TTS_CACHE_DIR: ttsCacheDir,
+      PPT_VIDEO_STUDIO_TTS_CACHE_MAX_BYTES: "1500",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((resolve) => server.once("exit", resolve));
+  t.after(async () => {
+    server.kill();
+    await exited;
+    await fs.rm(rootDir, { recursive: true, force: true });
+  });
+
+  const base = await new Promise((resolve, reject) => {
+    let output = "";
+    server.stdout.on("data", (data) => {
+      output += data;
+      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/u);
+      if (match) resolve(match[0]);
+    });
+    server.once("error", reject);
+    server.once("exit", () => reject(new Error("Test server exited before startup")));
+  });
+
+  // Write TTS cache files after startup cleanup so manual POST /api/disk/cleanup will prune them
+  const oldWav = path.join(ttsCacheDir, "old.wav");
+  const newWav = path.join(ttsCacheDir, "new.wav");
+  await fs.writeFile(oldWav, Buffer.alloc(1000, 1));
+  await fs.writeFile(newWav, Buffer.alloc(1000, 2));
+  const nowMs = Date.now();
+  await setFileAgeDays(oldWav, 10, nowMs);
+  await setFileAgeDays(newWav, 1, nowMs);
+
+  const usageRes = await fetch(`${base}/api/disk/usage`);
+  assert.equal(usageRes.status, 200);
+  const usageBefore = await usageRes.json();
+  assert.equal(usageBefore.ok, true);
+  assert.equal(usageBefore.exports.fileCount, 1);
+  assert.equal(usageBefore.exports.sizeBytes, 3000);
+  assert.equal(usageBefore.caches.ttsCache.sizeBytes, 2000);
+
+  const cleanupRes = await fetch(`${base}/api/disk/cleanup`, { method: "POST" });
+  assert.equal(cleanupRes.status, 200);
+  const cleanupPayload = await cleanupRes.json();
+  assert.equal(cleanupPayload.ok, true);
+  assert.equal(cleanupPayload.ttsCache.deletedFiles, 1);
+  assert.equal(cleanupPayload.ttsCache.freedBytes, 1000);
+  assert.equal(cleanupPayload.usage.exports.sizeBytes, 3000);
+  assert.equal(cleanupPayload.usage.caches.ttsCache.sizeBytes, 1000);
+
+  // Export video must still exist intact
+  assert.equal((await fs.stat(exportFile)).size, 3000);
 });

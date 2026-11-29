@@ -132,3 +132,25 @@ test("legacy settings.json with qwen TTS fields loads cleanly and maps to edge o
   assert.equal("qwenTtsInstructions" in loaded, false);
   assert.equal(getAiConfig().dashscopeApiKey, "bailian-vl-key");
 });
+
+test("importScriptMode defaults to ask, persists valid modes, and rejects invalid values", async (t) => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), "ppt-import-mode-settings-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = createAiSettingsStore(directory);
+
+  const initial = await store.load();
+  assert.equal(initial.importScriptMode, "ask");
+
+  for (const mode of ["vision", "refine", "manual", "ask"]) {
+    const saved = await store.save({ importScriptMode: mode });
+    assert.equal(saved.importScriptMode, mode);
+    assert.equal(getAiConfig().importScriptMode, mode);
+  }
+
+  await store.save({ importScriptMode: "vision" });
+  const reloaded = createAiSettingsStore(directory);
+  assert.equal((await reloaded.load()).importScriptMode, "vision");
+
+  await assert.rejects(reloaded.save({ importScriptMode: "invalid-mode" }));
+  assert.equal(getAiConfig().importScriptMode, "vision");
+});

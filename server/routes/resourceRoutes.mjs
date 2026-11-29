@@ -3,6 +3,7 @@ import path from "node:path";
 
 import {
   buildAttachmentContentDisposition,
+  deleteExportFile,
   extractExportFileNameFromUrl,
   listExportFiles,
   resolveExportFile,
@@ -388,6 +389,27 @@ export function createResourceRouteHandler({
         extraHeaders: {
           "Content-Disposition": buildAttachmentContentDisposition(fileInfo.fileName),
         },
+      });
+      return true;
+    }
+
+    if (request.method === "DELETE" && pathname.startsWith("/api/exports/")) {
+      const fileName = extractExportFileNameFromUrl(request.url);
+      if (!fileName) {
+        sendJson(response, 400, { error: "请求的视频文件名无效。" });
+        return true;
+      }
+
+      const deleted = await deleteExportFile(downloadsDir, fileName);
+      if (!deleted) {
+        sendJson(response, 404, { error: "没有找到对应的成品视频文件。" });
+        return true;
+      }
+
+      sendJson(response, 200, {
+        ok: true,
+        fileName: deleted.fileName,
+        sizeBytes: deleted.sizeBytes,
       });
       return true;
     }

@@ -166,6 +166,31 @@ export function sortCompletedProjects(items = []) {
   });
 }
 
+export function buildProjectCoverUrl(item) {
+  const id = String(item?.id || "").trim();
+  const snapshotCount = Number(item?.snapshotCount || 0);
+  if (!id || snapshotCount <= 0) {
+    return "";
+  }
+  const version = encodeURIComponent(String(item?.savedAt || "1"));
+  return `/api/projects/${encodeURIComponent(id)}/snapshots/0001.png?v=${version}`;
+}
+
+export async function renameServerProject(id, newTitle) {
+  const cleanTitle = String(newTitle || "").replace(/\s+/g, " ").trim();
+  if (!id || !cleanTitle) {
+    throw new Error("项目名称不能为空。");
+  }
+  const loaded = await loadServerProject(id);
+  const project = loaded.project;
+  project.title = cleanTitle;
+  project.displayTitle = cleanTitle;
+  return saveServerProjectDraft(project, {
+    id: loaded.id,
+    videoExport: loaded.videoExport || project.videoExport || null,
+  });
+}
+
 function normalizeServerSnapshots(rawSnapshots = []) {
   const slideSnapshots = [];
   for (const item of Array.isArray(rawSnapshots) ? rawSnapshots : []) {
