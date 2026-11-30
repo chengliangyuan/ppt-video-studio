@@ -12,10 +12,10 @@
 
 ## 快速启动
 
-需要 Node.js 22.13 或更新版本、npm，以及新版 Chrome 或 Edge。开发与本机验证以 macOS 为主；其他系统需自行验证渲染环境。Windows 7 不属于软件运行环境支持范围。
+需要 Node.js 22.13 或更新版本、npm，以及新版 Chrome 或 Edge。Windows 7 不属于软件运行环境支持范围。各平台的完整部署步骤见下方「部署教程」。
 
 ```bash
-git clone https://github.com/liuan365/ppt-video-studio.git
+git clone https://github.com/chengliangyuan/ppt-video-studio.git
 cd ppt-video-studio
 npm ci
 npm start
@@ -23,13 +23,26 @@ npm start
 
 浏览器打开 <http://127.0.0.1:5173>。按 `Ctrl+C` 停止服务。安装时需要联网下载依赖和 FFmpeg 可执行文件。
 
-1. 点击右上角 **API 设置**，填写自己的 DeepSeek 和阿里云百炼（千问）密钥并保存。
+1. 点击右上角 **设置**，填写自己的 DeepSeek 和阿里云百炼（千问）密钥并保存。
 2. 选择或拖入 `.pptx` 课件文件，导入后由服务端自动生成 1080p 原页画面。
 3. 导入后检查内容，按需润色，人工审核口播稿并锁定已确认页面。
 4. 选择声音、试听和字幕样式，点击生成视频。
 5. 成品保存到当前系统用户的 `Downloads` 目录，页面显示实际路径。
 
 详见 [中文使用说明](docs/usage-zh-CN.md)、[开发说明](CONTRIBUTING.md) 和 [隐私与安全](SECURITY.md)。
+
+## 部署教程
+
+按你手上的设备选一篇，步骤都是从零到能打开页面：
+
+- [懒猫微服（LPK 安装包）](docs/deploy-lazycat.md)：下载 `.lpk` 装上即用，首次启动约 4–6 分钟。
+- [macOS](docs/deploy-macos.md)：Node 22 + LibreOffice + poppler，源码运行。
+- [Windows](docs/deploy-windows.md)：Node 22 + LibreOffice + poppler-windows，源码运行。
+- [Linux](docs/deploy-linux.md)：Debian/Ubuntu/Fedora 源码运行，含 systemd 自启与 Docker 方式。
+- [Android 手机（Termux）](docs/deploy-termux.md)：一键脚本，proot Debian 整套运行。
+
+成品安装包（懒猫 LPK、Termux 部署包）统一发布在
+[ppt-video-studio-releases](https://github.com/chengliangyuan/ppt-video-studio-releases/releases)。
 
 ## 配置说明
 
