@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { cpus } from "node:os";
 
-export const VIDEO_EXPORT_FRAME_RATE = 12;
+export const VIDEO_EXPORT_FRAME_RATE = 30;
 export const FAST_RENDER_SEGMENT_SLIDE_COUNT = 12;
 export const FFMPEG_ENCODE_THREADS = 2;
 export const MP4_AUDIO_BITRATE = "128k";
 export const MP4_AUDIO_SAMPLE_RATE = "44100";
 export const MP4_H264_LEVEL = "4.0";
-export const VIDEO_TRACK_TIMESCALE = "90000";
+export const VIDEO_TRACK_TIMESCALE = "15360";
 export const VIDEO_EXPORT_MODES = new Set(["compatible", "fast"]);
 export const VIDEO_TRANSITIONS = new Set(["none", "fade"]);
 export const DEFAULT_TRANSITION_DURATION_SEC = 0.5;
@@ -70,14 +70,14 @@ export function escapeFilterPath(targetPath) {
 export function resolveSubtitleForceStyle(captionStyleId, platform = process.platform) {
   const fontName = platform === "linux" ? "Noto Sans CJK SC" : "Noto Sans SC";
   if (captionStyleId === "contrast-bold") {
-    return `Alignment=2,MarginV=26,FontName=${fontName},FontSize=17,BorderStyle=3,Outline=2,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H59101812,BackColour=&H59101812,Bold=1`;
+    return `Alignment=2,MarginV=26,FontName=${fontName},FontSize=17,BorderStyle=3,Outline=2,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H80101812,BackColour=&H80101812,Bold=1`;
   }
 
   if (captionStyleId === "glass-box") {
     return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00122122,OutlineColour=&H66FFFFFF,BackColour=&H66FFFFFF`;
   }
 
-  return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H7311211F,BackColour=&H7311211F`;
+  return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&HA611211F,BackColour=&HA611211F`;
 }
 
 /**
@@ -93,8 +93,8 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
       fontSize: 64,
       primaryColour: "&H00FFF8EF",
       secondaryColour: "&H00FFF8EF",
-      outlineColour: "&H59101812",
-      backColour: "&H59101812",
+      outlineColour: "&H80101812",
+      backColour: "&H80101812",
       bold: -1,
       borderStyle: 3,
       outline: 8,
@@ -132,8 +132,8 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
     fontSize: 60,
     primaryColour: "&H00FFF8EF",
     secondaryColour: "&H00FFF8EF",
-    outlineColour: "&H7311211F",
-    backColour: "&H7311211F",
+    outlineColour: "&HA611211F",
+    backColour: "&HA611211F",
     bold: 0,
     borderStyle: 3,
     outline: 4,
@@ -462,11 +462,9 @@ export function buildCompatibleH264Args() {
     "-preset",
     "veryfast",
     "-profile:v",
-    "baseline",
+    "high",
     "-level",
     MP4_H264_LEVEL,
-    "-tune",
-    "stillimage",
     "-crf",
     "22",
     "-pix_fmt",

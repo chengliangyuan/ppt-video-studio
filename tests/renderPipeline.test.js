@@ -46,7 +46,7 @@ test("segment encoding args unify timescale, yuv420p, threads and aresample for 
 
   const timescaleIndex = h264Args.indexOf("-video_track_timescale");
   assert.notEqual(timescaleIndex, -1);
-  assert.equal(h264Args[timescaleIndex + 1], "90000");
+  assert.equal(h264Args[timescaleIndex + 1], "15360");
 
   const pixFmtIndex = h264Args.indexOf("-pix_fmt");
   assert.notEqual(pixFmtIndex, -1);
