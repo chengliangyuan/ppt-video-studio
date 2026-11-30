@@ -1,5 +1,6 @@
 import {
   DEFAULT_EDGE_TTS_VOICE,
+  applyNarrationImport,
   buildPendingVisualTrack,
   buildProjectFromDeck,
   buildRenderPlan,
@@ -14,6 +15,12 @@ import {
   recalculateProjectDurations,
   setNarrationLocked,
 } from "./studioModel.js";
+import {
+  buildNarrationExport,
+  buildNarrationExportFileName,
+  formatNarrationImportSummary,
+  parseNarrationImport,
+} from "./scriptExchange.js";
 import { parsePptxBytes } from "./pptxParser.js";
 import { mountSettingsView } from "./apiSettings.js";
 import {
@@ -241,6 +248,7 @@ const state = {
     editingTitle: false,
     openProjectMenuId: "",
     openScriptMenu: false,
+    openExportScriptMenu: false,
     openQueuePopover: false,
     showImportScriptCard: false,
     rememberImportScriptMode: false,
@@ -289,6 +297,8 @@ function renderTopbar() {
 
   const view = state.route.view;
   const project = state.project;
+  const hasSlides = Boolean(project && Array.isArray(project.slides) && project.slides.length > 0);
+  topbar.classList.toggle("is-editor-active", view === "editor" && hasSlides);
   const engine = getEngineStatusBadge(state.aiSettings);
   const queueSummary = summarizeRenderQueue(state.renderQueue.jobs);
   const engineDotClass = engine.tone === "accent" ? "dot-locked" : engine.tone === "info" ? "dot-ready" : "dot-draft";
@@ -366,6 +376,32 @@ function renderTopbar() {
         ${
           project
             ? `
+              <div class="popover-anchor" data-export-script-anchor>
+                <button
+                  type="button"
+                  class="btn btn-sm ${state.ui.openExportScriptMenu ? "btn-soft" : ""}"
+                  data-action="toggle-export-script-menu"
+                  data-topbar-export-script-btn
+                  ${state.busy || !hasSlides ? "disabled" : ""}
+                >导出讲稿</button>
+                ${
+                  state.ui.openExportScriptMenu
+                    ? `
+                      <div class="menu-popover" data-export-script-popover>
+                        <button type="button" class="menu-item" data-action="copy-narration-export">复制全文</button>
+                        <button type="button" class="menu-item" data-action="download-narration-export">下载 .md</button>
+                      </div>
+                    `
+                    : ""
+                }
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-action="open-import-narration-dialog"
+                data-topbar-import-script-btn
+                ${state.busy || !hasSlides ? "disabled" : ""}
+              >导入讲稿</button>
               <button
                 type="button"
                 class="btn btn-sm ${isGlobalPreview ? "btn-soft" : ""}"
@@ -435,6 +471,15 @@ function updateTopbarStatusAndActions() {
     previewBtn.textContent = isGlobal ? "❚❚ 停止预览" : "▶ 整套预览";
     previewBtn.classList.toggle("btn-soft", isGlobal);
     previewBtn.disabled = state.busy;
+  }
+  const hasSlides = Boolean(project && Array.isArray(project.slides) && project.slides.length > 0);
+  const exportScriptBtn = topbar.querySelector("[data-topbar-export-script-btn]");
+  if (exportScriptBtn) {
+    exportScriptBtn.disabled = state.busy || !hasSlides;
+  }
+  const importScriptBtn = topbar.querySelector("[data-topbar-import-script-btn]");
+  if (importScriptBtn) {
+    importScriptBtn.disabled = state.busy || !hasSlides;
   }
   const queuePopoverBody = topbar.querySelector('[data-region="queue-popover-body"]');
   if (queuePopoverBody) {
@@ -668,6 +713,116 @@ function showRenameDialog(currentTitle) {
   });
 }
 
+function showImportNarrationDialog(project) {
+  return new Promise((resolve) => {
+    const slideCount = Array.isArray(project?.slides) ? project.slides.length : 0;
+    const dialog = document.createElement("dialog");
+    dialog.className = "v2-dialog v2-dialog-wide";
+    dialog.innerHTML = `
+      <div class="v2-dialog-body">
+        <h3 class="v2-dialog-title">导入润色讲稿</h3>
+        <p class="v2-dialog-text">粘贴外部 AI 润色后的全文，或选择 .md / .txt 文件导入（当前共 ${slideCount} 页，已锁定页面不会被覆盖）。</p>
+        <div class="v2-dialog-file-row">
+          <input type="file" class="sr-only" accept=".md,.txt,text/markdown,text/plain" data-import-file-input />
+          <button type="button" class="btn btn-sm" data-import-file-btn>选择 .md / .txt 文件</button>
+          <span class="v2-dialog-file-hint" data-import-file-name>支持 === 第N页 ===、## 第N页、**第N页**、[第N页] 等标记</span>
+        </div>
+        <textarea
+          class="form-control v2-dialog-textarea"
+          name="narrationText"
+          rows="10"
+          placeholder="在此粘贴包含页码标记的完整润色讲稿（例如：=== 第1页 ===）..."
+        ></textarea>
+        <p class="v2-dialog-error" data-import-error hidden></p>
+        <div class="v2-dialog-actions">
+          <button type="button" data-cancel class="btn">取消</button>
+          <button type="button" data-confirm-import class="btn btn-primary">导入</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(dialog);
+
+    const textarea = dialog.querySelector('textarea[name="narrationText"]');
+    const fileInput = dialog.querySelector("[data-import-file-input]");
+    const fileBtn = dialog.querySelector("[data-import-file-btn]");
+    const fileNameEl = dialog.querySelector("[data-import-file-name]");
+    const errorEl = dialog.querySelector("[data-import-error]");
+    let resolvedParsed = null;
+
+    const showInlineError = (message) => {
+      if (!errorEl) return;
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    };
+
+    const clearInlineError = () => {
+      if (!errorEl) return;
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    };
+
+    fileBtn?.addEventListener("click", () => {
+      fileInput?.click();
+    });
+
+    fileInput?.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+      if (!file) return;
+      try {
+        const text = await file.text();
+        if (textarea) {
+          textarea.value = text;
+        }
+        if (fileNameEl) {
+          fileNameEl.textContent = `已载入：${file.name}`;
+          fileNameEl.title = file.name;
+        }
+        clearInlineError();
+      } catch {
+        showInlineError("读取文件失败，请确认文件为 UTF-8 文本或直接粘贴内容。");
+      }
+    });
+
+    textarea?.addEventListener("input", () => {
+      if (errorEl && !errorEl.hidden) {
+        clearInlineError();
+      }
+    });
+
+    dialog.querySelector("[data-cancel]")?.addEventListener("click", () => {
+      resolvedParsed = null;
+      dialog.close("cancel");
+    });
+
+    dialog.querySelector("[data-confirm-import]")?.addEventListener("click", () => {
+      const rawText = String(textarea?.value || "");
+      if (!rawText.trim()) {
+        showInlineError("请先粘贴讲稿全文，或选择 .md / .txt 文件。");
+        textarea?.focus();
+        return;
+      }
+      const parsed = parseNarrationImport(rawText);
+      if (!parsed.pages.length) {
+        showInlineError(parsed.warnings[0] || "未识别到任何页码标记（如 === 第1页 ===），请检查内容后重试。");
+        textarea?.focus();
+        return;
+      }
+      resolvedParsed = parsed;
+      dialog.close("ok");
+    });
+
+    dialog.addEventListener("close", () => {
+      const result = dialog.returnValue === "ok" ? resolvedParsed : null;
+      dialog.remove();
+      resolve(result);
+    });
+
+    dialog.showModal();
+    textarea?.focus();
+  });
+}
+
 // ---------- Persistence & Draft Helpers ----------
 
 function getProject() {
@@ -826,6 +981,7 @@ async function handleRouteChange() {
 
   state.route = nextRoute;
   state.ui.openProjectMenuId = "";
+  state.ui.openExportScriptMenu = false;
   state.ui.openQueuePopover = false;
 
   if (nextRoute.view === "editor" && nextRoute.projectId) {
@@ -2033,6 +2189,71 @@ function exportProjectPlanFiles(project) {
   setNotice("已导出渲染方案 JSON 与 SRT 字幕文件。");
 }
 
+function handleDownloadNarrationExport() {
+  state.ui.openExportScriptMenu = false;
+  renderTopbar();
+  const project = getProject();
+  if (!project || !project.slides?.length) return;
+  const content = buildNarrationExport(project);
+  const fileName = buildNarrationExportFileName(project);
+  downloadTextFile(fileName, content, "text/markdown;charset=utf-8");
+  setNotice(`已下载讲稿文件：${fileName}`);
+}
+
+async function handleCopyNarrationExport() {
+  state.ui.openExportScriptMenu = false;
+  renderTopbar();
+  const project = getProject();
+  if (!project || !project.slides?.length) return;
+  const content = buildNarrationExport(project);
+  const fileName = buildNarrationExportFileName(project);
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      throw new Error("clipboard unavailable");
+    }
+    await navigator.clipboard.writeText(content);
+    setNotice(`已复制全套讲稿（共 ${project.slides.length} 页），可直接粘贴到网页 AI 润色。`);
+  } catch {
+    downloadTextFile(fileName, content, "text/markdown;charset=utf-8");
+    setNotice(`剪贴板不可用，已自动下载讲稿文件：${fileName}`);
+  }
+}
+
+async function handleImportNarrationDialog() {
+  const project = getProject();
+  if (!project || !project.slides?.length) return;
+  if (state.ui.openExportScriptMenu || state.ui.openQueuePopover || state.ui.openScriptMenu) {
+    state.ui.openExportScriptMenu = false;
+    state.ui.openQueuePopover = false;
+    state.ui.openScriptMenu = false;
+    renderTopbar();
+    refreshEditorViewParts(["script-head-only"]);
+  }
+
+  const parsed = await showImportNarrationDialog(project);
+  if (!parsed) return;
+
+  if (state.preview.mode !== "idle") stopPreview(false);
+  if (
+    document.activeElement instanceof HTMLTextAreaElement &&
+    document.activeElement.getAttribute("data-field") === "narration"
+  ) {
+    document.activeElement.blur();
+  }
+
+  let importSummary = null;
+  updateProject(
+    (draft) => {
+      importSummary = applyNarrationImport(draft, parsed);
+    },
+    { parts: ["slides", "stage", "script"] },
+  );
+
+  if (importSummary) {
+    setNotice(formatNarrationImportSummary(importSummary));
+  }
+}
+
 async function exportProjectPlanById(projectId) {
   if (!projectId) return;
   if (state.project?.id === projectId) {
@@ -2829,6 +3050,10 @@ function closeTransientMenus(event) {
     state.ui.openQueuePopover = false;
     renderTopbar();
   }
+  if (state.ui.openExportScriptMenu && !target?.closest("[data-export-script-anchor]")) {
+    state.ui.openExportScriptMenu = false;
+    renderTopbar();
+  }
   if (changed) {
     if (state.route.view === "projects") renderCurrentView();
     if (state.route.view === "editor") refreshEditorViewParts(["script-head-only"]);
@@ -2859,9 +3084,24 @@ APP.addEventListener("click", (event) => {
       renderToasts();
       break;
     case "toggle-queue-popover":
+      state.ui.openExportScriptMenu = false;
       state.ui.openQueuePopover = !state.ui.openQueuePopover;
       renderTopbar();
       if (state.ui.openQueuePopover) void refreshRenderQueue({ silent: true });
+      break;
+    case "toggle-export-script-menu":
+      state.ui.openQueuePopover = false;
+      state.ui.openExportScriptMenu = !state.ui.openExportScriptMenu;
+      renderTopbar();
+      break;
+    case "copy-narration-export":
+      void handleCopyNarrationExport();
+      break;
+    case "download-narration-export":
+      handleDownloadNarrationExport();
+      break;
+    case "open-import-narration-dialog":
+      void handleImportNarrationDialog();
       break;
     case "back-to-projects":
       navigateTo("projects");

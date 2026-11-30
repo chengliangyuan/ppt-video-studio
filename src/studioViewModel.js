@@ -174,11 +174,21 @@ export function getSlideStatusState(slide) {
     };
   }
   const text = String(slide?.narration || "").trim();
-  if (text && (slide?.narrationSource === "ai" || slide?.narrationSource === "manual")) {
+  if (
+    text &&
+    (slide?.narrationSource === "ai" ||
+      slide?.narrationSource === "manual" ||
+      slide?.narrationSource === "external")
+  ) {
     return {
       state: "ready",
       dotClass: "dot-ready",
-      label: slide?.narrationSource === "manual" ? "人工已改" : "已润色",
+      label:
+        slide?.narrationSource === "manual"
+          ? "人工已改"
+          : slide?.narrationSource === "external"
+            ? "外部润色导入"
+            : "已润色",
     };
   }
   return {
@@ -212,6 +222,9 @@ export function getSlideFirstSentenceSummary(slide) {
 export function getNarrationSourceLabel(slide) {
   if (slide?.narrationSource === "manual") {
     return "人工修改";
+  }
+  if (slide?.narrationSource === "external") {
+    return "外部润色导入";
   }
   if (slide?.narrationProvider === "deepseek") {
     return "DeepSeek";

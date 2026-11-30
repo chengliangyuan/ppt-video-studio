@@ -382,7 +382,7 @@ export function updateEditorScriptRegion(container, state, { syncInputValues = t
           data-action="optimize-script"
           ${state.busy ? "disabled" : ""}
         >润色本页</button>
-        <label class="lock-toggle ${slide.narrationLocked ? "is-locked" : ""}" title="锁定后整套润色将跳过本页，并标记为已审核">
+        <label class="lock-toggle ${slide.narrationLocked ? "is-locked" : ""}" title="锁定后整套润色与讲稿导入将跳过本页，并标记为已审核">
           <input type="checkbox" data-slide-toggle="narrationLocked" ${slide.narrationLocked ? "checked" : ""} />
           <span>${slide.narrationLocked ? "已锁定" : "锁定"}</span>
         </label>

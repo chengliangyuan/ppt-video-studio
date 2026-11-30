@@ -488,6 +488,71 @@ export function markManualNarrationApproved(slide, options = {}) {
   return ensureNarrationAuditFields(slide);
 }
 
+export function markExternalNarrationImported(slide, narration, options = {}) {
+  const timestamp = options.timestamp || new Date().toISOString();
+  slide.narration = String(narration ?? "");
+  slide.narrationSource = "external";
+  slide.narrationProvider = options.provider || "external-import";
+  slide.narrationReviewStatus = NARRATION_REVIEW_STATUS.EDITED;
+  slide.narrationLocked = false;
+  slide.narrationEditedAt = timestamp;
+  slide.narrationSavedAt = timestamp;
+  slide.narrationReviewedAt = "";
+  return ensureNarrationAuditFields(slide);
+}
+
+export function applyNarrationImport(project, parsedImport, options = {}) {
+  const slides = Array.isArray(project?.slides) ? project.slides : [];
+  const pages = Array.isArray(parsedImport)
+    ? parsedImport
+    : Array.isArray(parsedImport?.pages)
+      ? parsedImport.pages
+      : [];
+  const warnings = Array.isArray(parsedImport?.warnings) ? [...parsedImport.warnings] : [];
+  const timestamp = options.timestamp || new Date().toISOString();
+
+  const updated = [];
+  const skippedLocked = [];
+  const unmatched = [];
+
+  for (const entry of pages) {
+    const pageNum = Number(entry?.page);
+    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > slides.length) {
+      if (Number.isInteger(pageNum)) {
+        unmatched.push(pageNum);
+      }
+      warnings.push(`第 ${entry?.page} 页超出当前项目页数（共 ${slides.length} 页），已跳过。`);
+      continue;
+    }
+
+    const slide = slides[pageNum - 1];
+    if (!slide) {
+      unmatched.push(pageNum);
+      warnings.push(`第 ${pageNum} 页未找到对应幻灯片，已跳过。`);
+      continue;
+    }
+
+    if (slide.narrationLocked === true) {
+      skippedLocked.push(pageNum);
+      continue;
+    }
+
+    markExternalNarrationImported(slide, entry?.text ?? "", {
+      timestamp,
+      provider: options.provider,
+    });
+    slide.durationSec = estimateDurationFromNarration(slide.narration);
+    updated.push(pageNum);
+  }
+
+  return {
+    updated,
+    skippedLocked,
+    unmatched,
+    warnings,
+  };
+}
+
 export function setNarrationLocked(slide, locked) {
   slide.narrationLocked = Boolean(locked);
   return ensureNarrationAuditFields(slide);

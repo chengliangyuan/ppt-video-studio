@@ -11,6 +11,7 @@ import {
   getEngineStatusBadge,
   getImportScriptCardOptions,
   getLegacyProviderOverrideInfo,
+  getNarrationSourceLabel,
   getPrimaryActionState,
   getSaveStatusMeta,
   getSlideFirstSentenceSummary,
@@ -81,6 +82,17 @@ test("slide status dot and first-sentence summary follow v2 three-state rules", 
   assert.equal(getSlideStatusState({ narration: "模板初稿。", narrationSource: "template", narrationLocked: false }).state, "draft");
   assert.equal(getSlideStatusState({ narration: "AI 润色稿。", narrationSource: "ai", narrationLocked: false }).state, "ready");
   assert.equal(getSlideStatusState({ narration: "人工改稿。", narrationSource: "manual", narrationLocked: false }).state, "ready");
+  const externalStatus = getSlideStatusState({
+    narration: "外部润色稿。",
+    narrationSource: "external",
+    narrationLocked: false,
+  });
+  assert.equal(externalStatus.state, "ready");
+  assert.equal(externalStatus.label, "外部润色导入");
+  assert.equal(getNarrationSourceLabel({ narrationSource: "external", narrationProvider: "deepseek" }), "外部润色导入");
+  assert.equal(getNarrationSourceLabel({ narrationSource: "template" }), "本地模板");
+  assert.equal(getNarrationSourceLabel({ narrationSource: "manual" }), "人工修改");
+  assert.equal(getNarrationSourceLabel({ narrationSource: "ai", narrationProvider: "deepseek" }), "DeepSeek");
   assert.equal(getSlideStatusState({ narration: "锁定稿。", narrationSource: "template", narrationLocked: true }).state, "locked");
 
   const emptySummary = getSlideFirstSentenceSummary({ narration: "   ", narrationSource: "template" });
@@ -216,6 +228,7 @@ test("v2 flat frontend assets serve HTTP 200 and v1.4.0 legacy project round-tri
     "/src/main.js",
     "/src/apiSettings.js",
     "/src/studioModel.js",
+    "/src/scriptExchange.js",
     "/src/projectLibrary.js",
     "/src/studioViewModel.js",
     "/src/viewProjects.js",
