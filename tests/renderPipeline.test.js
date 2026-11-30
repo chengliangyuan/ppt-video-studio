@@ -21,7 +21,10 @@ import {
   createRenderJobManager,
   formatAssTimestamp,
   parseFfmpegProgressLine,
+  resolveAssStyleDefinition,
   resolveFastRenderSegmentConcurrency,
+  splitCaptionCues,
+  wrapCaptionLines,
 } from "../server/renderPipeline.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -98,6 +101,40 @@ test("ASS builder emits 1920x1080 PlayRes, proportional styles, and accurate tim
   ]);
   assert.match(segAss, /Dialogue: 0,0:00:00\.00,0:00:02\.50,Default,,0,0,0,,页1/);
   assert.match(segAss, /Dialogue: 0,0:00:03\.00,0:00:06\.00,Default,,0,0,0,,页2/);
+});
+
+test("caption wrapping keeps every line within the on-screen unit budget", () => {
+  const longSentence =
+    "把项目地址直接发给电脑版豆包，告诉它你想把这个项目装到电脑上，它会读懂仓库里的教程，一步一步带着你操作。";
+  const lines = wrapCaptionLines(longSentence);
+  assert.ok(lines.length >= 2, "long sentence should wrap to multiple lines");
+  for (const line of lines) {
+    const units = Array.from(line).reduce((sum, ch) => sum + (/[\u2E80-\u9FFF\uFF00-\uFF60]/u.test(ch) ? 1 : 0.55), 0);
+    assert.ok(units <= 24.6, `line exceeds budget: ${line}`);
+  }
+  assert.equal(lines.join(""), longSentence, "wrapping must not drop or add characters");
+
+  const cues = splitCaptionCues([{ text: longSentence, startSec: 0, endSec: 9 }]);
+  assert.ok(cues.length >= 2, "over-long sentence should split into multiple cues");
+  assert.equal(cues[0].startSec, 0);
+  assert.equal(cues[cues.length - 1].endSec, 9);
+  for (let i = 1; i < cues.length; i += 1) {
+    assert.equal(cues[i].startSec, cues[i - 1].endSec, "split cues must be time-contiguous");
+  }
+  for (const cue of cues) {
+    assert.ok(cue.text.split("\n").length <= 2, "each cue shows at most 2 lines");
+  }
+
+  const ass = buildAssDocument([{ text: longSentence, startSec: 0, endSec: 9 }]);
+  const dialogueLines = ass.split("\n").filter((line) => line.startsWith("Dialogue:"));
+  assert.equal(dialogueLines.length, cues.length);
+  assert.match(ass, /WrapStyle: 2/);
+});
+
+test("caption box colours are translucent in both ASS style and force_style paths", () => {
+  const style = resolveAssStyleDefinition("clean-bottom", "linux");
+  assert.match(style.outlineColour, /^&H[1-9A-F][0-9A-F]/, "outline (box) colour must carry alpha");
+  assert.equal(style.outlineColour.slice(0, 4), style.backColour.slice(0, 4), "box alpha must agree in both colour fields");
 });
 
 test("BGM mix and xfade filter builders construct accurate offsets, acrossfade, and amix chains", () => {

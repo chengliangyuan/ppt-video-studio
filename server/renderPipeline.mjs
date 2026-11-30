@@ -70,14 +70,14 @@ export function escapeFilterPath(targetPath) {
 export function resolveSubtitleForceStyle(captionStyleId, platform = process.platform) {
   const fontName = platform === "linux" ? "Noto Sans CJK SC" : "Noto Sans SC";
   if (captionStyleId === "contrast-bold") {
-    return `Alignment=2,MarginV=26,FontName=${fontName},FontSize=17,BorderStyle=3,Outline=2,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H00101812,BackColour=&H80101812,Bold=1`;
+    return `Alignment=2,MarginV=26,FontName=${fontName},FontSize=17,BorderStyle=3,Outline=2,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H59101812,BackColour=&H59101812,Bold=1`;
   }
 
   if (captionStyleId === "glass-box") {
-    return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00122122,OutlineColour=&H00FFFFFF,BackColour=&H66FFFFFF`;
+    return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00122122,OutlineColour=&H66FFFFFF,BackColour=&H66FFFFFF`;
   }
 
-  return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H0011211F,BackColour=&H8011211F`;
+  return `Alignment=2,MarginV=24,FontName=${fontName},FontSize=16,BorderStyle=3,Outline=1,Shadow=0,PrimaryColour=&H00FFF8EF,OutlineColour=&H7311211F,BackColour=&H7311211F`;
 }
 
 /**
@@ -93,8 +93,8 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
       fontSize: 64,
       primaryColour: "&H00FFF8EF",
       secondaryColour: "&H00FFF8EF",
-      outlineColour: "&H00101812",
-      backColour: "&H80101812",
+      outlineColour: "&H59101812",
+      backColour: "&H59101812",
       bold: -1,
       borderStyle: 3,
       outline: 8,
@@ -113,7 +113,7 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
       fontSize: 60,
       primaryColour: "&H00122122",
       secondaryColour: "&H00122122",
-      outlineColour: "&H00FFFFFF",
+      outlineColour: "&H66FFFFFF",
       backColour: "&H66FFFFFF",
       bold: 0,
       borderStyle: 3,
@@ -132,8 +132,8 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
     fontSize: 60,
     primaryColour: "&H00FFF8EF",
     secondaryColour: "&H00FFF8EF",
-    outlineColour: "&H0011211F",
-    backColour: "&H8011211F",
+    outlineColour: "&H7311211F",
+    backColour: "&H7311211F",
     bold: 0,
     borderStyle: 3,
     outline: 4,
@@ -163,18 +163,107 @@ export function escapeAssText(text) {
     .trim();
 }
 
-export function buildAssDocument(captionSegments = [], { captionStyleId = "clean-bottom", platform = process.platform } = {}) {
-  const style = resolveAssStyleDefinition(captionStyleId, platform);
-  const dialogues = [];
+/**
+ * 字幕排版约束：1920×1080 画布、字号 60、左右边距各 120 时，一行约可容纳 28 个全角字；
+ * 取 24 个全角字宽为一行上限（半角字按 0.55 宽计），每条字幕最多 2 行。
+ * 长句先按标点换行，仍超过 2 行时按字数比例把时间切成多条字幕，避免单行冲出屏幕。
+ */
+export const CAPTION_MAX_LINE_UNITS = 24;
+export const CAPTION_MAX_LINES_PER_CUE = 2;
 
-  for (const segment of Array.isArray(captionSegments) ? captionSegments : []) {
-    const text = escapeAssText(segment?.text || "");
-    if (!text) {
+const CAPTION_BREAK_AFTER = new Set(["，", "。", "；", "：", "、", "！", "？", "）", "】", "》", ",", ".", ";", ":", "!", "?", "…"]);
+
+function captionCharUnits(char) {
+  return /[\u1100-\u11FF\u2E80-\u9FFF\uA000-\uA4FF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u.test(char)
+    ? 1
+    : 0.55;
+}
+
+export function wrapCaptionLines(text, maxUnits = CAPTION_MAX_LINE_UNITS) {
+  const lines = [];
+  for (const hardLine of String(text || "").split(/\r?\n/)) {
+    const chars = Array.from(hardLine.replace(/[ \t]+/g, " ").trim());
+    if (chars.length === 0) {
+      continue;
+    }
+    let current = "";
+    let currentUnits = 0;
+    let breakIndex = -1; // current 内最后一个可断点之后的位置
+    let breakUnits = 0;
+    const flush = (upto) => {
+      const line = current.slice(0, upto).trim();
+      if (line) {
+        lines.push(line);
+      }
+      const rest = current.slice(upto).replace(/^ +/, "");
+      current = rest;
+      currentUnits = Array.from(rest).reduce((sum, ch) => sum + captionCharUnits(ch), 0);
+      breakIndex = -1;
+      breakUnits = 0;
+    };
+    for (const char of chars) {
+      const units = captionCharUnits(char);
+      if (currentUnits + units > maxUnits && current.length > 0) {
+        if (breakIndex > 0) {
+          flush(breakIndex);
+        } else {
+          flush(current.length);
+        }
+      }
+      current += char;
+      currentUnits += units;
+      if (CAPTION_BREAK_AFTER.has(char) || char === " ") {
+        breakIndex = current.length;
+        breakUnits = currentUnits;
+      }
+    }
+    if (current.trim()) {
+      lines.push(current.trim());
+    }
+  }
+  return lines;
+}
+
+export function splitCaptionCues(segments = [], { maxUnits = CAPTION_MAX_LINE_UNITS, maxLines = CAPTION_MAX_LINES_PER_CUE } = {}) {
+  const cues = [];
+  for (const segment of Array.isArray(segments) ? segments : []) {
+    const rawText = String(segment?.text || "").trim();
+    if (!rawText) {
       continue;
     }
     const startSec = Math.max(0, Number(segment?.startSec) || 0);
     const endSec = Math.max(startSec + 0.05, Number(segment?.endSec) || startSec + 0.05);
-    dialogues.push(`Dialogue: 0,${formatAssTimestamp(startSec)},${formatAssTimestamp(endSec)},${style.name},,0,0,0,,${text}`);
+    const lines = wrapCaptionLines(rawText, maxUnits);
+    if (lines.length <= maxLines) {
+      cues.push({ text: lines.join("\n"), startSec, endSec });
+      continue;
+    }
+    const chunks = [];
+    for (let i = 0; i < lines.length; i += maxLines) {
+      chunks.push(lines.slice(i, i + maxLines));
+    }
+    const totalChars = chunks.reduce((sum, chunk) => sum + Array.from(chunk.join("")).length, 0) || 1;
+    let cursor = startSec;
+    chunks.forEach((chunk, index) => {
+      const share = Array.from(chunk.join("")).length / totalChars;
+      const chunkEnd = index === chunks.length - 1 ? endSec : Number((cursor + (endSec - startSec) * share).toFixed(3));
+      cues.push({ text: chunk.join("\n"), startSec: Number(cursor.toFixed(3)), endSec: chunkEnd });
+      cursor = chunkEnd;
+    });
+  }
+  return cues;
+}
+
+export function buildAssDocument(captionSegments = [], { captionStyleId = "clean-bottom", platform = process.platform } = {}) {
+  const style = resolveAssStyleDefinition(captionStyleId, platform);
+  const dialogues = [];
+
+  for (const cue of splitCaptionCues(captionSegments)) {
+    const text = escapeAssText(cue.text || "");
+    if (!text) {
+      continue;
+    }
+    dialogues.push(`Dialogue: 0,${formatAssTimestamp(cue.startSec)},${formatAssTimestamp(cue.endSec)},${style.name},,0,0,0,,${text}`);
   }
 
   if (dialogues.length === 0) {
@@ -186,7 +275,7 @@ export function buildAssDocument(captionSegments = [], { captionStyleId = "clean
     "ScriptType: v4.00+",
     `PlayResX: ${ASS_PLAY_RES_X}`,
     `PlayResY: ${ASS_PLAY_RES_Y}`,
-    "WrapStyle: 0",
+    "WrapStyle: 2",
     "ScaledBorderAndShadow: yes",
     "",
     "[V4+ Styles]",

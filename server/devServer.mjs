@@ -52,6 +52,7 @@ import {
   normalizeVideoTransition,
   resolveFastRenderSegmentConcurrency,
   runFfmpegWithProgress,
+  splitCaptionCues,
 } from "./renderPipeline.mjs";
 import {
   DEFAULT_SENTENCE_PAUSE_MS,
@@ -501,21 +502,15 @@ function formatSrtTimestamp(seconds) {
 }
 
 function buildSlideSrt(captionSegments = []) {
-  return captionSegments
-    .map((segment, index) => {
-      const text = String(segment?.text || "").trim();
-      if (!text) {
-        return "";
-      }
-
+  return splitCaptionCues(captionSegments)
+    .map((cue, index) => {
       return [
         String(index + 1),
-        `${formatSrtTimestamp(segment.startSec)} --> ${formatSrtTimestamp(segment.endSec)}`,
-        text,
+        `${formatSrtTimestamp(cue.startSec)} --> ${formatSrtTimestamp(cue.endSec)}`,
+        cue.text,
         "",
       ].join("\n");
     })
-    .filter(Boolean)
     .join("\n");
 }
 

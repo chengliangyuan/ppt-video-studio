@@ -1,6 +1,6 @@
 {
   "name": "ppt-video-studio",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "Local PPTX to narrated video studio with editable scripts and subtitles",
   "license": "MIT",
