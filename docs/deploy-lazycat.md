@@ -4,12 +4,12 @@
 
 ## 安装
 
-1. 下载安装包（v2.0.0）：
-   [pptvideo-2.0.0.lpk](https://github.com/chengliangyuan/ppt-video-studio-releases/releases/download/v2.0.0/pptvideo-2.0.0.lpk)
+1. 下载安装包（v2.0.1）：
+   [pptvideo-2.0.1.lpk](https://github.com/chengliangyuan/ppt-video-studio-releases/releases/download/v2.0.0/pptvideo-2.0.1.lpk)
    （发布页：<https://github.com/chengliangyuan/ppt-video-studio-releases/releases>）
 2. 任选一种安装方式：
-   - **微服界面**：在懒猫微服的应用管理里找到「本地安装 / 导入 LPK」入口（不同系统版本名称略有差异，认准 LPK 字样），上传 `pptvideo-2.0.0.lpk`。
-   - **命令行**：SSH 登录微服后执行 `/lzcsys/bin/lpk-manager install pptvideo-2.0.0.lpk`。
+   - **微服界面**：在懒猫微服的应用管理里找到「本地安装 / 导入 LPK」入口（不同系统版本名称略有差异，认准 LPK 字样），上传 `pptvideo-2.0.1.lpk`。
+   - **命令行**：SSH 登录微服后执行 `/lzcsys/bin/lpk-manager install pptvideo-2.0.1.lpk`。
 3. 首次启动约需 4–6 分钟（容器内自动安装 LibreOffice、pdftoppm 与字体），之后在微服桌面打开「PPT 视频工作台」即可使用。
 
 ## 首次设置
@@ -25,7 +25,7 @@
 ## 升级
 
 下载新版 `.lpk` 直接再次安装即可覆盖升级。项目、成品与设置保存在应用数据目录
-`/lzcsys/data/appvar/io.github.liuan365.pptvideo/`，升级不会丢失。
+`/lzcsys/data/appvar/io.github.chengliangyuan.pptvideo/`，升级不会丢失。
 
 ## 常见问题
 
