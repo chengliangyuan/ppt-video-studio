@@ -10,6 +10,7 @@ import {
   extractProjectIdFromUrl,
   extractProjectSubpathFromUrl,
   isValidProjectId,
+  saveProject,
 } from "../server/projectStore.mjs";
 
 test("projectStore validates projectId and blocks path traversal in URLs", () => {
@@ -197,4 +198,99 @@ test("HTTP /api/projects supports full CRUD, snapshot persistence, BGM upload/de
   const delRes = await fetch(`${base}/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
   assert.equal(delRes.status, 200);
   assert.equal((await fetch(`${base}/api/projects/${encodeURIComponent(projectId)}`)).status, 404);
+});
+
+test("saveProject never overwrites existing project snapshots from fastRenderSnapshotsDir staging area", async (t) => {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "ppt-save-no-overwrite-"));
+  const projectsDir = path.join(dir, "projects");
+  const stagingDir = path.join(dir, "server-render-assets", "proj-fix-a", "snapshots");
+  await fs.mkdir(projectsDir, { recursive: true });
+  await fs.mkdir(stagingDir, { recursive: true });
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const makePng = (tag, width = 1920, height = 1080) => {
+    const tagBytes = Buffer.from(tag, "utf8");
+    const buf = Buffer.alloc(24 + tagBytes.length);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write("IHDR", 12, "ascii");
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    tagBytes.copy(buf, 24);
+    return buf;
+  };
+
+  const stagingSlide1 = makePng("STAGING-OLD-SLIDE-1");
+  const stagingSlide2 = makePng("STAGING-OLD-SLIDE-2");
+  await fs.writeFile(path.join(stagingDir, "0001.png"), stagingSlide1);
+  await fs.writeFile(path.join(stagingDir, "0002.png"), stagingSlide2);
+
+  // Initial save: copies initial snapshots into projects/<id>/snapshots/
+  const firstSave = await saveProject(
+    projectsDir,
+    {
+      id: "proj-fix-a",
+      project: {
+        id: "proj-fix-a",
+        title: "快照保护测试",
+        slides: [
+          { id: "slide-1", index: 1, title: "第一页", narration: "初稿", durationSec: 5 },
+          { id: "slide-2", index: 2, title: "第二页", narration: "初稿2", durationSec: 5 },
+        ],
+      },
+    },
+    { fastRenderSnapshotsDir: stagingDir },
+  );
+  assert.equal(firstSave.snapshots.length, 2);
+
+  // Manually repair slide 1 in the authoritative project snapshots directory
+  const projectSnapshotsDir = path.join(projectsDir, "proj-fix-a", "snapshots");
+  const repairedSlide1 = makePng("REPAIRED-MANUAL-SLIDE-1");
+  await fs.writeFile(path.join(projectSnapshotsDir, "0001.png"), repairedSlide1);
+
+  // Add a previously missing slide 3 to staging
+  const stagingSlide3 = makePng("STAGING-NEW-SLIDE-3");
+  await fs.writeFile(path.join(stagingDir, "0003.png"), stagingSlide3);
+
+  // Subsequent save (e.g. user edits narration / prompt and saves)
+  const secondSave = await saveProject(
+    projectsDir,
+    {
+      id: "proj-fix-a",
+      project: {
+        id: "proj-fix-a",
+        title: "快照保护测试",
+        slides: [
+          { id: "slide-1", index: 1, title: "第一页", narration: "润色后的讲稿", durationSec: 6 },
+          { id: "slide-2", index: 2, title: "第二页", narration: "初稿2", durationSec: 5 },
+        ],
+      },
+    },
+    { fastRenderSnapshotsDir: stagingDir },
+  );
+  assert.equal(secondSave.snapshots.length, 3);
+
+  // Assert slide 1 was NOT overwritten by staging
+  const slide1After = await fs.readFile(path.join(projectSnapshotsDir, "0001.png"));
+  assert.deepEqual(slide1After, repairedSlide1);
+  // Assert slide 2 remained intact
+  const slide2After = await fs.readFile(path.join(projectSnapshotsDir, "0002.png"));
+  assert.deepEqual(slide2After, stagingSlide2);
+  // Assert missing slide 3 was backfilled from staging
+  const slide3After = await fs.readFile(path.join(projectSnapshotsDir, "0003.png"));
+  assert.deepEqual(slide3After, stagingSlide3);
+
+  // Explicit replaceSnapshots: true still replaces all when intentionally requested
+  await saveProject(
+    projectsDir,
+    {
+      id: "proj-fix-a",
+      project: { id: "proj-fix-a", title: "快照保护测试", slides: [] },
+    },
+    { fastRenderSnapshotsDir: stagingDir, replaceSnapshots: true },
+  );
+  const slide1Replaced = await fs.readFile(path.join(projectSnapshotsDir, "0001.png"));
+  assert.deepEqual(slide1Replaced, stagingSlide1);
 });

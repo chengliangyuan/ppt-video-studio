@@ -7,11 +7,12 @@ import { promisify } from "node:util";
 
 import { createSubsetPptxBuffer } from "./pptxSubset.mjs";
 import { normalizePptxFontsForRender, normalizePreviewHtmlFonts } from "./pptxFontMap.mjs";
+import { preprocessPptxSmartArtForRender } from "./pptxSmartArt.mjs";
 import { prepareLibreOfficeFontconfig } from "./fontAssets.mjs";
 import { resolvePresentationRenderEngineStatus } from "./renderEngine.mjs";
 
 const execFileAsync = promisify(execFile);
-const NATIVE_PREVIEW_CACHE_REVISION = "2026-03-09-font-map-v1";
+const NATIVE_PREVIEW_CACHE_REVISION = "2026-12-18-smartart-v1";
 const PREVIEW_STRATEGIES = {
   libreoffice: {
     engine: "libreoffice-pdf",
@@ -400,13 +401,23 @@ async function convertPdfAttachments(bundleDir, html) {
   return rewrittenHtml;
 }
 
-export async function ensureNativePreviewBundle({ buffer, fileName, generatedPreviewDir, slideIndices = [], engineHint = "" }) {
+export async function ensureNativePreviewBundle({
+  buffer,
+  fileName,
+  generatedPreviewDir,
+  slideIndices = [],
+  engineHint = "",
+  preprocessSmartArt = true,
+}) {
   if (!buffer || buffer.length === 0) {
     throw new Error("没有收到可生成原生预览的 PPT 文件。");
   }
 
   const subset = createSubsetPptxBuffer(buffer, slideIndices);
-  const normalizedFonts = normalizePptxFontsForRender(subset.buffer);
+  const smartArtProcessed = preprocessSmartArt
+    ? preprocessPptxSmartArtForRender(subset.buffer)
+    : { buffer: subset.buffer, changed: false, replacedCount: 0, replacedSlides: [] };
+  const normalizedFonts = normalizePptxFontsForRender(smartArtProcessed.buffer);
   const fontReplacementWarnings = buildFontReplacementWarnings(normalizedFonts.replacements);
   const safeFileName = appendRangeSuffixToFileName(sanitizeFileName(fileName), subset.partial ? subset.slideRangeLabel : "");
   const cacheKey = createNativePreviewCacheKey(buffer, {
@@ -439,48 +450,79 @@ export async function ensureNativePreviewBundle({ buffer, fileName, generatedPre
   await fs.mkdir(previewRootDir, { recursive: true });
   const sourcePath = path.join(previewRootDir, safeFileName);
   if (!(await fileNameExists(sourcePath))) {
-    await fs.writeFile(sourcePath, normalizedFonts.buffer);
+    // 保留 native-preview 里的原始 PPTX 文件本体，不写入 SmartArt 预处理或字体改写后的副本。
+    await fs.writeFile(sourcePath, subset.buffer);
   }
 
+  const needsRenderWorkingCopy = smartArtProcessed.changed || normalizedFonts.changed;
+  const renderWorkDir = needsRenderWorkingCopy ? path.join(previewRootDir, ".render-work") : "";
+  const renderSourcePath = needsRenderWorkingCopy ? path.join(renderWorkDir, safeFileName) : sourcePath;
+
   let manifest = null;
-  if (preferredStrategy.engine === PREVIEW_STRATEGIES.libreoffice.engine) {
-    try {
-      const pdfPath = await convertPresentationToPdfWithLibreOffice({
-        previewRootDir,
-        safeFileName,
-        sourcePath,
-        libreOfficeBinary: renderEngineStatus.binaryPath,
-        projectRoot,
-      });
-      manifest = buildPdfPreviewManifest({
-        previewRootDir,
-        pdfPath,
-        safeFileName,
-        cacheKey,
-        strategy: PREVIEW_STRATEGIES.libreoffice,
-        sourceSlideIndices: subset.partial ? subset.selectedIndices : [],
-        totalSlideCount: subset.totalSlides,
-        partial: subset.partial,
-      });
-    } catch (error) {
+  try {
+    if (needsRenderWorkingCopy) {
+      await fs.mkdir(renderWorkDir, { recursive: true });
+      await fs.writeFile(renderSourcePath, normalizedFonts.buffer);
+    }
+
+    if (preferredStrategy.engine === PREVIEW_STRATEGIES.libreoffice.engine) {
+      try {
+        const pdfPath = await convertPresentationToPdfWithLibreOffice({
+          previewRootDir,
+          safeFileName,
+          sourcePath: renderSourcePath,
+          libreOfficeBinary: renderEngineStatus.binaryPath,
+          projectRoot,
+        });
+        manifest = buildPdfPreviewManifest({
+          previewRootDir,
+          pdfPath,
+          safeFileName,
+          cacheKey,
+          strategy: PREVIEW_STRATEGIES.libreoffice,
+          sourceSlideIndices: subset.partial ? subset.selectedIndices : [],
+          totalSlideCount: subset.totalSlides,
+          partial: subset.partial,
+        });
+      } catch (error) {
+        if (!supportsQuickLookPreview()) {
+          throw new Error(
+            error instanceof Error
+              ? `LibreOffice 渲染失败，且当前系统不支持 Quick Look 回退：${error.message}`
+              : "LibreOffice 渲染失败，且当前系统不支持 Quick Look 回退。",
+          );
+        }
+
+        manifest = await prepareQuickLookBundle({
+          previewRootDir,
+          sourcePath: renderSourcePath,
+          safeFileName,
+          cacheKey,
+          strategy: PREVIEW_STRATEGIES.quicklook,
+          fallbackFrom: "libreoffice",
+          warnings: [
+            ...fontReplacementWarnings,
+            error instanceof Error ? error.message : "LibreOffice 渲染失败，已回退到系统兼容预览。",
+            ...getRenderFallbackWarnings(renderEngineStatus),
+          ],
+          sourceSlideIndices: subset.partial ? subset.selectedIndices : [],
+          totalSlideCount: subset.totalSlides,
+          partial: subset.partial,
+        });
+      }
+    } else {
       if (!supportsQuickLookPreview()) {
-        throw new Error(
-          error instanceof Error
-            ? `LibreOffice 渲染失败，且当前系统不支持 Quick Look 回退：${error.message}`
-            : "LibreOffice 渲染失败，且当前系统不支持 Quick Look 回退。",
-        );
+        throw new Error("当前系统没有可用的独立 Office 渲染内核，请先打包或配置 LibreOffice。");
       }
 
       manifest = await prepareQuickLookBundle({
         previewRootDir,
-        sourcePath,
+        sourcePath: renderSourcePath,
         safeFileName,
         cacheKey,
         strategy: PREVIEW_STRATEGIES.quicklook,
-        fallbackFrom: "libreoffice",
         warnings: [
           ...fontReplacementWarnings,
-          error instanceof Error ? error.message : "LibreOffice 渲染失败，已回退到系统兼容预览。",
           ...getRenderFallbackWarnings(renderEngineStatus),
         ],
         sourceSlideIndices: subset.partial ? subset.selectedIndices : [],
@@ -488,25 +530,10 @@ export async function ensureNativePreviewBundle({ buffer, fileName, generatedPre
         partial: subset.partial,
       });
     }
-  } else {
-    if (!supportsQuickLookPreview()) {
-      throw new Error("当前系统没有可用的独立 Office 渲染内核，请先打包或配置 LibreOffice。");
+  } finally {
+    if (renderWorkDir) {
+      await fs.rm(renderWorkDir, { recursive: true, force: true }).catch(() => undefined);
     }
-
-    manifest = await prepareQuickLookBundle({
-      previewRootDir,
-      sourcePath,
-      safeFileName,
-      cacheKey,
-      strategy: PREVIEW_STRATEGIES.quicklook,
-      warnings: [
-        ...fontReplacementWarnings,
-        ...getRenderFallbackWarnings(renderEngineStatus),
-      ],
-      sourceSlideIndices: subset.partial ? subset.selectedIndices : [],
-      totalSlideCount: subset.totalSlides,
-      partial: subset.partial,
-    });
   }
 
   if (normalizedFonts.replacements.length > 0) {

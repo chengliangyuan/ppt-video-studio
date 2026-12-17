@@ -81,8 +81,8 @@ export function resolveSubtitleForceStyle(captionStyleId, platform = process.pla
 }
 
 /**
- * 按 1080 / 288 = 3.75 比例将旧版 libass 默认坐标系（PlayResY=288）的 force_style
- * 等比换算至 PlayResX=1920, PlayResY=1080，保持字号、描边、底边距视觉一致。
+ * 基于 PlayResX=1920, PlayResY=1080 坐标系定义三套主字幕 ASS 样式：
+ * 字号与描边按 1080 / 288 = 3.75 比例换算，MarginV 统一较基线下调 36px（54 / 62）以减少遮挡画面主体。
  */
 export function resolveAssStyleDefinition(captionStyleId, platform = process.platform) {
   const fontName = platform === "linux" ? "Noto Sans CJK SC" : "Noto Sans SC";
@@ -102,7 +102,7 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
       alignment: 2,
       marginL: 120,
       marginR: 120,
-      marginV: 98,
+      marginV: 62,
     };
   }
 
@@ -122,7 +122,7 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
       alignment: 2,
       marginL: 120,
       marginR: 120,
-      marginV: 90,
+      marginV: 54,
     };
   }
 
@@ -141,7 +141,7 @@ export function resolveAssStyleDefinition(captionStyleId, platform = process.pla
     alignment: 2,
     marginL: 120,
     marginR: 120,
-    marginV: 90,
+    marginV: 54,
   };
 }
 
@@ -159,27 +159,41 @@ export function escapeAssText(text) {
     .replace(/\\/g, "\\\\")
     .replace(/\{/g, "\\{")
     .replace(/\}/g, "\\}")
-    .replace(/\r?\n/g, "\\N")
+    .replace(/\r?\n/g, " ")
     .trim();
 }
 
 /**
- * 字幕排版约束：1920×1080 画布、字号 60、左右边距各 120 时，一行约可容纳 28 个全角字；
- * 取 24 个全角字宽为一行上限（半角字按 0.55 宽计），每条字幕最多 2 行。
- * 长句先按标点换行，仍超过 2 行时按字数比例把时间切成多条字幕，避免单行冲出屏幕。
+ * 字幕排版约束：1920×1080 画布、左右边距各 120（可用宽 1680px），FontSize 64 下 24 全角单位约 1536px；
+ * 取 24 个全角字宽为单行上限（半角字按 0.55 宽计），每条字幕固定单行（不换行、不输出 \N）。
+ * 长句按标点/空白切分为多条单行字幕，并按字数比例分配时间，保证单行放得进画面且不压内容。
  */
 export const CAPTION_MAX_LINE_UNITS = 24;
-export const CAPTION_MAX_LINES_PER_CUE = 2;
+export const CAPTION_MAX_LINES_PER_CUE = 1;
 
+const CAPTION_FULLWIDTH_HUNDREDTHS = 100;
+const CAPTION_HALFWIDTH_HUNDREDTHS = 55;
 const CAPTION_BREAK_AFTER = new Set(["，", "。", "；", "：", "、", "！", "？", "）", "】", "》", ",", ".", ";", ":", "!", "?", "…"]);
 
-function captionCharUnits(char) {
+function captionCharUnitHundredths(char) {
   return /[\u1100-\u11FF\u2E80-\u9FFF\uA000-\uA4FF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u.test(char)
-    ? 1
-    : 0.55;
+    ? CAPTION_FULLWIDTH_HUNDREDTHS
+    : CAPTION_HALFWIDTH_HUNDREDTHS;
+}
+
+export function measureCaptionUnits(text) {
+  let hundredths = 0;
+  for (const ch of Array.from(String(text || ""))) {
+    hundredths += captionCharUnitHundredths(ch);
+  }
+  return hundredths / 100;
 }
 
 export function wrapCaptionLines(text, maxUnits = CAPTION_MAX_LINE_UNITS) {
+  const maxHundredths = Math.max(
+    CAPTION_FULLWIDTH_HUNDREDTHS,
+    Math.round(Number(maxUnits || CAPTION_MAX_LINE_UNITS) * 100),
+  );
   const lines = [];
   for (const hardLine of String(text || "").split(/\r?\n/)) {
     const chars = Array.from(hardLine.replace(/[ \t]+/g, " ").trim());
@@ -187,9 +201,8 @@ export function wrapCaptionLines(text, maxUnits = CAPTION_MAX_LINE_UNITS) {
       continue;
     }
     let current = "";
-    let currentUnits = 0;
+    let currentHundredths = 0;
     let breakIndex = -1; // current 内最后一个可断点之后的位置
-    let breakUnits = 0;
     const flush = (upto) => {
       const line = current.slice(0, upto).trim();
       if (line) {
@@ -197,24 +210,26 @@ export function wrapCaptionLines(text, maxUnits = CAPTION_MAX_LINE_UNITS) {
       }
       const rest = current.slice(upto).replace(/^ +/, "");
       current = rest;
-      currentUnits = Array.from(rest).reduce((sum, ch) => sum + captionCharUnits(ch), 0);
+      currentHundredths = 0;
+      for (const ch of Array.from(rest)) {
+        currentHundredths += captionCharUnitHundredths(ch);
+      }
       breakIndex = -1;
-      breakUnits = 0;
     };
     for (const char of chars) {
-      const units = captionCharUnits(char);
-      if (currentUnits + units > maxUnits && current.length > 0) {
+      const charHundredths = captionCharUnitHundredths(char);
+      if (currentHundredths + charHundredths > maxHundredths && current.length > 0) {
         if (breakIndex > 0) {
           flush(breakIndex);
-        } else {
+        }
+        if (currentHundredths + charHundredths > maxHundredths && current.length > 0) {
           flush(current.length);
         }
       }
       current += char;
-      currentUnits += units;
+      currentHundredths += charHundredths;
       if (CAPTION_BREAK_AFTER.has(char) || char === " ") {
         breakIndex = current.length;
-        breakUnits = currentUnits;
       }
     }
     if (current.trim()) {
@@ -224,7 +239,7 @@ export function wrapCaptionLines(text, maxUnits = CAPTION_MAX_LINE_UNITS) {
   return lines;
 }
 
-export function splitCaptionCues(segments = [], { maxUnits = CAPTION_MAX_LINE_UNITS, maxLines = CAPTION_MAX_LINES_PER_CUE } = {}) {
+export function splitCaptionCues(segments = [], { maxUnits = CAPTION_MAX_LINE_UNITS } = {}) {
   const cues = [];
   for (const segment of Array.isArray(segments) ? segments : []) {
     const rawText = String(segment?.text || "").trim();
@@ -234,21 +249,20 @@ export function splitCaptionCues(segments = [], { maxUnits = CAPTION_MAX_LINE_UN
     const startSec = Math.max(0, Number(segment?.startSec) || 0);
     const endSec = Math.max(startSec + 0.05, Number(segment?.endSec) || startSec + 0.05);
     const lines = wrapCaptionLines(rawText, maxUnits);
-    if (lines.length <= maxLines) {
-      cues.push({ text: lines.join("\n"), startSec, endSec });
+    if (lines.length === 0) {
       continue;
     }
-    const chunks = [];
-    for (let i = 0; i < lines.length; i += maxLines) {
-      chunks.push(lines.slice(i, i + maxLines));
+    if (lines.length === 1) {
+      cues.push({ text: lines[0], startSec, endSec });
+      continue;
     }
-    const totalChars = chunks.reduce((sum, chunk) => sum + Array.from(chunk.join("")).length, 0) || 1;
+    const totalChars = lines.reduce((sum, line) => sum + Array.from(line).length, 0) || 1;
     let cursor = startSec;
-    chunks.forEach((chunk, index) => {
-      const share = Array.from(chunk.join("")).length / totalChars;
-      const chunkEnd = index === chunks.length - 1 ? endSec : Number((cursor + (endSec - startSec) * share).toFixed(3));
-      cues.push({ text: chunk.join("\n"), startSec: Number(cursor.toFixed(3)), endSec: chunkEnd });
-      cursor = chunkEnd;
+    lines.forEach((line, index) => {
+      const share = Array.from(line).length / totalChars;
+      const cueEnd = index === lines.length - 1 ? endSec : Number((cursor + (endSec - startSec) * share).toFixed(3));
+      cues.push({ text: line, startSec: Number(cursor.toFixed(3)), endSec: cueEnd });
+      cursor = cueEnd;
     });
   }
   return cues;
@@ -275,7 +289,7 @@ export function buildAssDocument(captionSegments = [], { captionStyleId = "clean
     "ScriptType: v4.00+",
     `PlayResX: ${ASS_PLAY_RES_X}`,
     `PlayResY: ${ASS_PLAY_RES_Y}`,
-    "WrapStyle: 2",
+    "WrapStyle: 1",
     "ScaledBorderAndShadow: yes",
     "",
     "[V4+ Styles]",

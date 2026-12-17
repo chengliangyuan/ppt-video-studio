@@ -75,6 +75,7 @@ import {
   mountEditorShell,
   patchSingleSlideThumb,
   renderQueueItemsMarkup,
+  syncNarrationHighlightBackdrop,
   updateEditorImportChoiceRegion,
   updateEditorLatestVideoRegion,
   updateEditorQueueRegion,
@@ -3329,6 +3330,22 @@ APP.addEventListener("focusout", (event) => {
   }
 });
 
+APP.addEventListener(
+  "scroll",
+  (event) => {
+    const target = event.target;
+    if (target instanceof HTMLTextAreaElement && target.getAttribute("data-field") === "narration") {
+      const stack = target.closest(".script-editor-stack");
+      const backdrop = stack?.querySelector("[data-narration-backdrop]");
+      if (backdrop) {
+        backdrop.scrollTop = target.scrollTop;
+        backdrop.scrollLeft = target.scrollLeft;
+      }
+    }
+  },
+  true,
+);
+
 APP.addEventListener("input", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
@@ -3344,6 +3361,7 @@ APP.addEventListener("input", (event) => {
       { render: false },
     );
     const viewRoot = getRegion("view-root");
+    syncNarrationHighlightBackdrop(viewRoot, target.value, target);
     updateEditorScriptFooter(viewRoot, state);
     patchSingleSlideThumb(viewRoot, state, state.selectedSlideIndex);
     updateProgressUi(getProject());

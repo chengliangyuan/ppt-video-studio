@@ -1237,23 +1237,83 @@ textarea:disabled {
   gap: 8px;
 }
 
-.script-textarea {
+.script-editor-stack {
+  position: relative;
   flex: 1 1 auto;
   min-height: 96px;
   width: 100%;
-  resize: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
-  padding: 10px 12px;
   background: var(--surface);
-  color: var(--text);
+  overflow: hidden;
+}
+
+.script-editor-stack:focus-within {
+  border-color: var(--accent);
+}
+
+.script-highlight-backdrop,
+.script-textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  padding: 10px 12px;
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.65;
+  letter-spacing: normal;
+  word-spacing: normal;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.script-highlight-backdrop {
+  z-index: 1;
+  pointer-events: none;
+  user-select: none;
+  background: transparent;
+  color: transparent;
+  scrollbar-color: transparent transparent;
+}
+
+.script-highlight-backdrop::-webkit-scrollbar,
+.script-highlight-backdrop::-webkit-scrollbar-thumb,
+.script-highlight-backdrop::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.script-highlight-backdrop .narration-hl {
+  background: #fef08a;
+  color: transparent;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.24);
+}
+
+.script-textarea {
+  z-index: 2;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--text);
   outline: none;
 }
 
-.script-textarea:focus {
-  border-color: var(--accent);
+.script-hl-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #fef08a;
+  color: #713f12;
+  font-weight: 500;
 }
 
 .visual-hint-row {
@@ -2086,6 +2146,10 @@ textarea.form-control {
 
   .script-card {
     min-height: 240px;
+  }
+
+  .script-editor-stack {
+    min-height: 130px;
   }
 
   .script-textarea {

@@ -368,6 +368,7 @@ export async function renderPptxBufferToSnapshots({
     buffer,
     fileName,
     generatedPreviewDir: generatedNativePreviewDir,
+    preprocessSmartArt: true,
   });
 
   if (!manifest?.pdfUrl) {

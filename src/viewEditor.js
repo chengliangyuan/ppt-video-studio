@@ -21,6 +21,7 @@ import {
   getSlideFirstSentenceSummary,
   getSlideStatusState,
 } from "./studioViewModel.js";
+import { countNarrationHighlights, renderHighlightedNarrationHtml } from "./narrationHighlight.js";
 
 function renderSlideThumbMarkup(slide, index, snapshot, isActive) {
   const status = getSlideStatusState(slide);
@@ -107,11 +108,14 @@ export function mountEditorShell(container, state) {
         <section class="script-card" data-region="editor-script">
           <div class="script-head" data-region="script-head"></div>
           <div class="script-body">
-            <textarea
-              class="script-textarea"
-              data-field="narration"
-              placeholder="在此输入或编辑当前页口播讲稿..."
-            ></textarea>
+            <div class="script-editor-stack">
+              <div class="script-highlight-backdrop" data-narration-backdrop aria-hidden="true"></div>
+              <textarea
+                class="script-textarea"
+                data-field="narration"
+                placeholder="在此输入或编辑当前页口播讲稿..."
+              ></textarea>
+            </div>
             <div class="visual-hint-row">
               <label class="visual-hint-label" for="editor-visual-hint">镜头提示</label>
               <input
@@ -412,7 +416,20 @@ export function updateEditorScriptRegion(container, state, { syncInputValues = t
     }
   }
 
+  syncNarrationHighlightBackdrop(container, textareaEl ? textareaEl.value : slide.narration || "", textareaEl);
   updateEditorScriptFooter(container, state);
+}
+
+export function syncNarrationHighlightBackdrop(container, text, textareaEl = null) {
+  if (!container) return;
+  const backdropEl = container.querySelector("[data-narration-backdrop]");
+  if (!backdropEl) return;
+  backdropEl.innerHTML = renderHighlightedNarrationHtml(text || "");
+  const activeTextarea = textareaEl || container.querySelector('textarea[data-field="narration"]');
+  if (activeTextarea) {
+    backdropEl.scrollTop = activeTextarea.scrollTop;
+    backdropEl.scrollLeft = activeTextarea.scrollLeft;
+  }
 }
 
 export function updateEditorScriptFooter(container, state) {
@@ -423,6 +440,7 @@ export function updateEditorScriptFooter(container, state) {
   if (!slide || !footerEl) return;
 
   const chars = countCharacters(slide.narration || "");
+  const highlightCount = countNarrationHighlights(slide.narration || "");
   const dur = formatDuration(slide.durationSec || 0);
   const sourceLabel = getNarrationSourceLabel(slide);
   const status = getSlideStatusState(slide);
@@ -433,6 +451,11 @@ export function updateEditorScriptFooter(container, state) {
       <span>${chars} 字</span>
       <span>预计 ${escapeHtml(dur)}</span>
       <span>来源：${escapeHtml(sourceLabel)}</span>
+      ${
+        highlightCount > 0
+          ? `<span class="script-hl-count" title="讲稿中含英文、数字或符号，已用浅黄底标注，试听时可重点核对 TTS 发音">高亮 ${highlightCount} 处</span>`
+          : ""
+      }
     </div>
     <span class="status-inline">
       <span class="status-dot ${status.dotClass}"></span>

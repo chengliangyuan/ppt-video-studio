@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 
 import ffmpegPath from "ffmpeg-static";
 import {
+  CAPTION_MAX_LINES_PER_CUE,
+  CAPTION_MAX_LINE_UNITS,
   LOUDNORM_FILTER,
   buildAssDocument,
   buildBgmMixFilterComplex,
@@ -20,9 +22,11 @@ import {
   buildXfadeFilterComplex,
   createRenderJobManager,
   formatAssTimestamp,
+  measureCaptionUnits,
   parseFfmpegProgressLine,
   resolveAssStyleDefinition,
   resolveFastRenderSegmentConcurrency,
+  resolveSubtitleForceStyle,
   splitCaptionCues,
   wrapCaptionLines,
 } from "../server/renderPipeline.mjs";
@@ -78,7 +82,7 @@ test("segment encoding args unify timescale, yuv420p, threads and aresample for 
   assert.equal(LOUDNORM_FILTER, "loudnorm=I=-16:TP=-1.5:LRA=11");
 });
 
-test("ASS builder emits 1920x1080 PlayRes, proportional styles, and accurate timestamps", () => {
+test("ASS builder emits 1920x1080 PlayRes, single-line cues, lowered MarginV, WrapStyle 1, and accurate timestamps", () => {
   assert.equal(formatAssTimestamp(0), "0:00:00.00");
   assert.equal(formatAssTimestamp(62.55), "0:01:02.55");
 
@@ -91,9 +95,14 @@ test("ASS builder emits 1920x1080 PlayRes, proportional styles, and accurate tim
   );
   assert.match(ass, /PlayResX: 1920/);
   assert.match(ass, /PlayResY: 1080/);
-  assert.match(ass, /Style: Default,Noto Sans CJK SC,64,/);
+  assert.match(ass, /WrapStyle: 1/);
+  assert.doesNotMatch(ass, /WrapStyle: 2/);
+  assert.match(ass, /Style: Default,Noto Sans CJK SC,64,.*,120,120,62,1/);
+  assert.doesNotMatch(ass, /\\N/);
   assert.match(ass, /Dialogue: 0,0:00:00\.00,0:00:02\.25,Default,,0,0,0,,第一句字幕。/);
-  assert.match(ass, /Dialogue: 0,0:00:02\.50,0:00:05\.10,Default,,0,0,0,,第二句\\\{测试\\\}\\N换行/);
+  // "第二句{测试}\n换行" (7 chars + 2 chars, span 2.6s) splits into two single-line cues without \N
+  assert.match(ass, /Dialogue: 0,0:00:02\.50,0:00:04\.52,Default,,0,0,0,,第二句\\\{测试\\\}/);
+  assert.match(ass, /Dialogue: 0,0:00:04\.52,0:00:05\.10,Default,,0,0,0,,换行/);
 
   const segAss = buildSegmentAss([
     { durationSec: 3.0, captionSegments: [{ text: "页1", startSec: 0, endSec: 2.5 }] },
@@ -103,32 +112,108 @@ test("ASS builder emits 1920x1080 PlayRes, proportional styles, and accurate tim
   assert.match(segAss, /Dialogue: 0,0:00:03\.00,0:00:06\.00,Default,,0,0,0,,页2/);
 });
 
-test("caption wrapping keeps every line within the on-screen unit budget", () => {
+test("caption splitting produces single-line cues within the 24-unit budget without \\N and preserves total duration", () => {
+  assert.equal(CAPTION_MAX_LINE_UNITS, 24);
+  assert.equal(CAPTION_MAX_LINES_PER_CUE, 1);
+
   const longSentence =
     "把项目地址直接发给电脑版豆包，告诉它你想把这个项目装到电脑上，它会读懂仓库里的教程，一步一步带着你操作。";
   const lines = wrapCaptionLines(longSentence);
-  assert.ok(lines.length >= 2, "long sentence should wrap to multiple lines");
+  assert.ok(lines.length >= 2, "long sentence should split into multiple single-line chunks");
   for (const line of lines) {
-    const units = Array.from(line).reduce((sum, ch) => sum + (/[\u2E80-\u9FFF\uFF00-\uFF60]/u.test(ch) ? 1 : 0.55), 0);
-    assert.ok(units <= 24.6, `line exceeds budget: ${line}`);
+    assert.ok(measureCaptionUnits(line) <= 24, `line exceeds 24-unit budget: ${line} (${measureCaptionUnits(line)})`);
+    assert.equal(line.includes("\n"), false, "chunk must not contain newline");
+    assert.equal(line.includes("\\N"), false, "chunk must not contain ASS \\N");
   }
-  assert.equal(lines.join(""), longSentence, "wrapping must not drop or add characters");
+  assert.equal(lines.join(""), longSentence, "splitting must not drop or add characters");
 
   const cues = splitCaptionCues([{ text: longSentence, startSec: 0, endSec: 9 }]);
-  assert.ok(cues.length >= 2, "over-long sentence should split into multiple cues");
+  assert.equal(cues.length, lines.length, "each single-line chunk should become its own cue");
   assert.equal(cues[0].startSec, 0);
   assert.equal(cues[cues.length - 1].endSec, 9);
-  for (let i = 1; i < cues.length; i += 1) {
-    assert.equal(cues[i].startSec, cues[i - 1].endSec, "split cues must be time-contiguous");
+  let totalDuration = 0;
+  for (let i = 0; i < cues.length; i += 1) {
+    const cue = cues[i];
+    if (i > 0) {
+      assert.equal(cue.startSec, cues[i - 1].endSec, "split cues must be time-contiguous");
+    }
+    assert.ok(cue.endSec > cue.startSec, "each cue must have positive duration");
+    totalDuration += cue.endSec - cue.startSec;
+    assert.equal(cue.text.split("\n").length, 1, "each cue must be strictly single-line");
+    assert.equal(cue.text.includes("\\N"), false, "cue text must not contain \\N");
+    assert.ok(
+      measureCaptionUnits(cue.text) <= 24,
+      `cue exceeds 24-unit budget: ${cue.text} (${measureCaptionUnits(cue.text)})`,
+    );
   }
-  for (const cue of cues) {
-    assert.ok(cue.text.split("\n").length <= 2, "each cue shows at most 2 lines");
-  }
+  assert.ok(Math.abs(totalDuration - 9) < 1e-6, `total allocated duration should stay 9s, got ${totalDuration}`);
 
   const ass = buildAssDocument([{ text: longSentence, startSec: 0, endSec: 9 }]);
   const dialogueLines = ass.split("\n").filter((line) => line.startsWith("Dialogue:"));
   assert.equal(dialogueLines.length, cues.length);
-  assert.match(ass, /WrapStyle: 2/);
+  for (const dialogueLine of dialogueLines) {
+    assert.equal(dialogueLine.includes("\\N"), false, `ASS dialogue must not contain \\N: ${dialogueLine}`);
+  }
+  assert.match(ass, /WrapStyle: 1/);
+});
+
+test("splitCaptionCues strictly enforces <= 24 units and single-line output on punctuation/ASCII/newline edge cases", () => {
+  const samples = [
+    "," + "中".repeat(19) + "abcdefgh" + "文",
+    "A".repeat(100),
+    "第一行内容12345\n第二行内容ABCDE\r\n第三行：请核对安全规范与操作手册中的关键条款，确保现场零事故。",
+  ];
+
+  for (const text of samples) {
+    const cues = splitCaptionCues([{ text, startSec: 1.5, endSec: 11.5 }]);
+    assert.ok(cues.length >= 2, `expected multiple cues for: ${text}`);
+    assert.equal(cues[0].startSec, 1.5);
+    assert.equal(cues[cues.length - 1].endSec, 11.5);
+    let durationSum = 0;
+    for (let i = 0; i < cues.length; i += 1) {
+      const cue = cues[i];
+      if (i > 0) {
+        assert.equal(cue.startSec, cues[i - 1].endSec);
+      }
+      durationSum += cue.endSec - cue.startSec;
+      assert.equal(cue.text.includes("\n"), false);
+      assert.equal(cue.text.includes("\r"), false);
+      assert.equal(cue.text.includes("\\N"), false);
+      assert.ok(
+        measureCaptionUnits(cue.text) <= 24,
+        `edge-case cue exceeded 24 units: ${cue.text} (${measureCaptionUnits(cue.text)})`,
+      );
+    }
+    assert.ok(Math.abs(durationSum - 10) < 1e-6);
+  }
+});
+
+test("main ASS styles lower MarginV (54 / 62) with WrapStyle 1 while leaving 16/17pt force_style untouched", () => {
+  const defaultStyle = resolveAssStyleDefinition("clean-bottom", "linux");
+  const glassStyle = resolveAssStyleDefinition("glass-box", "linux");
+  const contrastStyle = resolveAssStyleDefinition("contrast-bold", "linux");
+  const fallbackStyle = resolveAssStyleDefinition("unknown-style", "linux");
+
+  assert.equal(defaultStyle.marginV, 54);
+  assert.equal(glassStyle.marginV, 54);
+  assert.equal(contrastStyle.marginV, 62);
+  assert.equal(fallbackStyle.marginV, 54);
+
+  const defaultAss = buildAssDocument([{ text: "测试", startSec: 0, endSec: 1 }], { captionStyleId: "clean-bottom", platform: "linux" });
+  const glassAss = buildAssDocument([{ text: "测试", startSec: 0, endSec: 1 }], { captionStyleId: "glass-box", platform: "linux" });
+  const contrastAss = buildAssDocument([{ text: "测试", startSec: 0, endSec: 1 }], { captionStyleId: "contrast-bold", platform: "linux" });
+
+  assert.match(defaultAss, /WrapStyle: 1/);
+  assert.match(defaultAss, /Style: Default,Noto Sans CJK SC,60,.*,120,120,54,1/);
+  assert.match(glassAss, /WrapStyle: 1/);
+  assert.match(glassAss, /Style: Default,Noto Sans CJK SC,60,.*,120,120,54,1/);
+  assert.match(contrastAss, /WrapStyle: 1/);
+  assert.match(contrastAss, /Style: Default,Noto Sans CJK SC,64,.*,120,120,62,1/);
+
+  // Non-main 16/17pt force_style definitions remain untouched
+  assert.match(resolveSubtitleForceStyle("clean-bottom", "linux"), /MarginV=24,FontName=Noto Sans CJK SC,FontSize=16,/);
+  assert.match(resolveSubtitleForceStyle("glass-box", "linux"), /MarginV=24,FontName=Noto Sans CJK SC,FontSize=16,/);
+  assert.match(resolveSubtitleForceStyle("contrast-bold", "linux"), /MarginV=26,FontName=Noto Sans CJK SC,FontSize=17,/);
 });
 
 test("caption box colours are translucent in both ASS style and force_style paths", () => {

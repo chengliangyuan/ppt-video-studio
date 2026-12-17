@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -288,6 +288,8 @@ export async function syncSnapshotsToProjectDir(sourceSnapshotsDir, projectsDir,
   const targetSnapshotsDir = path.join(projectDir, "snapshots");
   await fs.mkdir(targetSnapshotsDir, { recursive: true });
 
+  const overwrite = options.overwrite !== undefined ? Boolean(options.overwrite) : Boolean(options.replaceAll);
+
   if (options.replaceAll) {
     const existing = await fs.readdir(targetSnapshotsDir).catch(() => []);
     const incomingSet = new Set(pngFiles);
@@ -298,16 +300,30 @@ export async function syncSnapshotsToProjectDir(sourceSnapshotsDir, projectsDir,
     );
   }
 
+  let copiedCount = 0;
   for (const fileName of pngFiles) {
     const src = path.join(sourceSnapshotsDir, fileName);
     const dst = path.join(targetSnapshotsDir, fileName);
     if (path.resolve(src) === path.resolve(dst)) {
       continue;
     }
+    if (!overwrite) {
+      try {
+        await fs.copyFile(src, dst, fsConstants.COPYFILE_EXCL);
+        copiedCount += 1;
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          continue;
+        }
+        throw error;
+      }
+      continue;
+    }
     await fs.copyFile(src, dst);
+    copiedCount += 1;
   }
 
-  return pngFiles.length;
+  return copiedCount;
 }
 
 function sanitizeProjectPayloadForDisk(rawProject, projectId, savedAt, videoExport) {
@@ -348,6 +364,7 @@ export async function saveProject(projectsDir, payload, options = {}) {
     await syncSnapshotsToProjectDir(options.fastRenderSnapshotsDir, projectsDir, projectId, {
       createIfMissing: false,
       replaceAll: options.replaceSnapshots === true,
+      overwrite: options.replaceSnapshots === true,
     });
   }
 

@@ -126,15 +126,35 @@ function cleanTextItems(items) {
   return mergeBrokenTextFragments(mergeListMarkers(uniqueConsecutive(flattened)));
 }
 
+function parseXmlAttributes(tagXml) {
+  const attrs = {};
+  for (const match of String(tagXml || "").matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*"([^"]*)"/g)) {
+    attrs[match[1]] = match[2];
+  }
+  return attrs;
+}
+
+function parseRelationshipEntries(xml, baseDirectory) {
+  const entries = [];
+  for (const match of String(xml || "").matchAll(/<Relationship\b[^>]*>/g)) {
+    const attrs = parseXmlAttributes(match[0]);
+    if (!attrs.Id || !attrs.Target) {
+      continue;
+    }
+    entries.push({
+      id: attrs.Id,
+      type: attrs.Type || "",
+      target: normalizeOfficePath(baseDirectory, attrs.Target),
+    });
+  }
+  return entries;
+}
+
 function parseRelationships(xml, baseDirectory) {
   const map = new Map();
-  const matcher = /<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"/g;
-
-  for (const match of xml.matchAll(matcher)) {
-    const [, id, target] = match;
-    map.set(id, normalizeOfficePath(baseDirectory, target));
+  for (const entry of parseRelationshipEntries(xml, baseDirectory)) {
+    map.set(entry.id, entry.target);
   }
-
   return map;
 }
 
@@ -192,15 +212,197 @@ function getNotesPathForSlide(archive, slidePath) {
     return "";
   }
 
-  const relationshipMap = parseRelationships(xml, pathDirectoryName(slidePath));
-  for (const match of xml.matchAll(/<Relationship\b[^>]*Id="([^"]+)"[^>]*Type="([^"]+)"[^>]*>/g)) {
-    const [, id, type] = match;
-    if (/\/notesSlide$/u.test(type)) {
-      return relationshipMap.get(id) || "";
+  for (const entry of parseRelationshipEntries(xml, pathDirectoryName(slidePath))) {
+    if (/\/notesSlide$/u.test(entry.type)) {
+      return entry.target || "";
     }
   }
 
   return "";
+}
+
+function isSmartArtPlaceholderText(value) {
+  const trimmed = String(value || "").trim();
+  return !trimmed || trimmed === "[文本]" || trimmed === "[Text]" || trimmed === "点击此处添加文本" || trimmed === "点击此处添加标题";
+}
+
+export function extractSmartArtTextItems(diagramXml) {
+  const xml = String(diagramXml || "");
+  if (!xml) {
+    return [];
+  }
+
+  const points = [];
+  const pointsById = new Map();
+  const ptMatcher = /<dgm:pt\b([^>]*?)(?:\/>|>([\s\S]*?)<\/dgm:pt>)/g;
+
+  for (const match of xml.matchAll(ptMatcher)) {
+    const attrs = parseXmlAttributes(match[1]);
+    const body = match[2] || "";
+    const modelId = attrs.modelId || "";
+    const type = attrs.type || "node";
+    const tMatch = body.match(/<dgm:t\b[^>]*>([\s\S]*?)<\/dgm:t>/);
+    const texts = tMatch ? extractParagraphText(tMatch[1]).filter((item) => !isSmartArtPlaceholderText(item)) : [];
+    const point = {
+      modelId,
+      type,
+      texts,
+      order: points.length,
+    };
+    points.push(point);
+    if (modelId && !pointsById.has(modelId)) {
+      pointsById.set(modelId, point);
+    }
+  }
+
+  const childrenByParent = new Map();
+  const childIds = new Set();
+  const cxnMatcher = /<dgm:cxn\b([^>]*?)(?:\/>|>[\s\S]*?<\/dgm:cxn>)/g;
+  let cxnOrder = 0;
+
+  for (const match of xml.matchAll(cxnMatcher)) {
+    const attrs = parseXmlAttributes(match[1]);
+    const type = attrs.type || "parOf";
+    if (type !== "parOf") {
+      continue;
+    }
+    const srcId = attrs.srcId || "";
+    const destId = attrs.destId || "";
+    if (!srcId || !destId) {
+      continue;
+    }
+    const rawOrd = attrs.srcOrd !== undefined ? Number(attrs.srcOrd) : Number.POSITIVE_INFINITY;
+    const srcOrd = Number.isFinite(rawOrd) ? rawOrd : Number.POSITIVE_INFINITY;
+    if (!childrenByParent.has(srcId)) {
+      childrenByParent.set(srcId, []);
+    }
+    childrenByParent.get(srcId).push({ destId, srcOrd, order: cxnOrder });
+    childIds.add(destId);
+    cxnOrder += 1;
+  }
+
+  for (const children of childrenByParent.values()) {
+    children.sort((left, right) => {
+      if (left.srcOrd !== right.srcOrd) {
+        return left.srcOrd - right.srcOrd;
+      }
+      return left.order - right.order;
+    });
+  }
+
+  const isDataTextPoint = (point) => point && (point.type === "node" || point.type === "asst");
+  const collected = [];
+  const visitedIds = new Set();
+
+  const visit = (modelId) => {
+    if (!modelId || visitedIds.has(modelId)) {
+      return;
+    }
+    visitedIds.add(modelId);
+    const point = pointsById.get(modelId);
+    if (isDataTextPoint(point) && point.texts.length > 0) {
+      collected.push(...point.texts);
+    }
+    const children = childrenByParent.get(modelId) || [];
+    for (const child of children) {
+      visit(child.destId);
+    }
+  };
+
+  const docRoots = points.filter((point) => point.type === "doc" && point.modelId);
+  if (docRoots.length > 0) {
+    for (const root of docRoots) {
+      visit(root.modelId);
+    }
+  } else {
+    for (const point of points) {
+      if (point.modelId && !childIds.has(point.modelId)) {
+        visit(point.modelId);
+      }
+    }
+  }
+
+  for (const point of points) {
+    if (!isDataTextPoint(point) || point.texts.length === 0) {
+      continue;
+    }
+    if (point.modelId && visitedIds.has(point.modelId)) {
+      continue;
+    }
+    if (point.modelId) {
+      visitedIds.add(point.modelId);
+    }
+    collected.push(...point.texts);
+  }
+
+  if (collected.length > 0) {
+    return uniqueConsecutive(collected);
+  }
+
+  return extractParagraphText(xml).filter((item) => !isSmartArtPlaceholderText(item));
+}
+
+function getDiagramDataPathsForSlide(archive, slidePath, slideXml) {
+  const relationshipsPath = getSlideRelationshipsPath(slidePath);
+  const relsXml = readArchiveText(archive, relationshipsPath);
+  if (!relsXml) {
+    return { dataPaths: [], drawingPaths: [] };
+  }
+
+  const entries = parseRelationshipEntries(relsXml, pathDirectoryName(slidePath));
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const dataPaths = [];
+  const seenDataPaths = new Set();
+
+  const pushDataPath = (target) => {
+    if (target && archive[target] && !seenDataPaths.has(target)) {
+      seenDataPaths.add(target);
+      dataPaths.push(target);
+    }
+  };
+
+  for (const match of String(slideXml || "").matchAll(/<dgm:relIds\b([^>]*?)\/?>/g)) {
+    const attrs = parseXmlAttributes(match[1]);
+    const dmId = attrs["r:dm"];
+    if (dmId && byId.has(dmId)) {
+      pushDataPath(byId.get(dmId).target);
+    }
+  }
+
+  const drawingPaths = [];
+  const seenDrawingPaths = new Set();
+  for (const entry of entries) {
+    if (/\/diagramData$/u.test(entry.type)) {
+      pushDataPath(entry.target);
+    } else if (/\/diagramDrawing$/u.test(entry.type) && entry.target && archive[entry.target] && !seenDrawingPaths.has(entry.target)) {
+      seenDrawingPaths.add(entry.target);
+      drawingPaths.push(entry.target);
+    }
+  }
+
+  return { dataPaths, drawingPaths };
+}
+
+function readSlideSmartArtTexts(archive, slidePath, slideXml) {
+  const { dataPaths, drawingPaths } = getDiagramDataPathsForSlide(archive, slidePath, slideXml);
+  if (dataPaths.length === 0 && drawingPaths.length === 0) {
+    return [];
+  }
+
+  const items = [];
+  for (const dataPath of dataPaths) {
+    const diagramXml = readArchiveText(archive, dataPath);
+    items.push(...extractSmartArtTextItems(diagramXml));
+  }
+
+  if (items.length === 0 && drawingPaths.length > 0) {
+    for (const drawingPath of drawingPaths) {
+      const drawingXml = readArchiveText(archive, drawingPath);
+      items.push(...extractParagraphText(drawingXml).filter((item) => !isSmartArtPlaceholderText(item)));
+    }
+  }
+
+  return uniqueConsecutive(items);
 }
 
 function pathDirectoryName(filePath) {
@@ -273,7 +475,9 @@ export function parsePptxBytes(bytes, { fileName = "deck.pptx" } = {}) {
 
   const slides = slidePaths.map((path, index) => {
     const slideXml = readArchiveText(archive, path);
-    const textItems = extractParagraphText(slideXml);
+    const slideTextItems = extractParagraphText(slideXml);
+    const smartArtTextItems = readSlideSmartArtTexts(archive, path, slideXml);
+    const textItems = uniqueConsecutive([...slideTextItems, ...smartArtTextItems]);
     const notes = readSlideNotes(archive, path);
     const title = pickTitle(textItems, index + 1);
     const bodyPoints = pickBodyPoints(textItems, title);
