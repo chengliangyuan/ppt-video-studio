@@ -9,6 +9,7 @@ const rootFiles = new Set([
   ".gitignore",
   ".env.local.example",
   "README.md",
+  "LICENSE",
   "SECURITY.md",
   "CONTRIBUTING.md",
   "Dockerfile",
